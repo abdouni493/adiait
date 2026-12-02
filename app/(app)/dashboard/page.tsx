@@ -24,7 +24,7 @@
  */
 
 import { useMemo, useState } from "react";
-import { useData, uid } from "@/lib/store/data";
+import { useData } from "@/lib/store/data";
 import { useSession } from "@/lib/store/session";
 import { useToast } from "@/lib/store/toast";
 import { Card, CardBody } from "@/components/ui/Card";
@@ -125,7 +125,7 @@ interface DaySeance {
 
 function AdminDashboard() {
   const db = useData();
-  const { sessions, attendance, students, subscriptions, classes, cashMove, push } = db;
+  const { sessions, attendance, students, subscriptions, classes, cashMove, saveExpense } = db;
   const { addToast } = useToast();
   const can = useCan("dashboard");
   const { user } = useSession();
@@ -540,23 +540,12 @@ function AdminDashboard() {
       return;
     }
     if (cashKind === "expense") {
-      // Une dépense est d'abord une dépense du club : elle est écrite dans
-      // le registre des dépenses ET sortie de la caisse, exactement comme sur
-      // l'écran Dépenses.
-      push("expenses", {
-        id: uid("exp"),
-        name: cashLabel.trim(),
-        categoryId: undefined,
-        amount,
-        date: cashDate,
-      });
-      push("cash", {
-        id: uid("csh"),
-        type: "expense",
-        amount: -amount,
-        date: `${cashDate}T${new Date().toISOString().slice(11)}`,
-        description: `Dépense : ${cashLabel.trim()}`,
-      });
+      // Une dépense est d'abord une dépense du club : elle est écrite dans le
+      // registre des dépenses ET sortie de la caisse. Les deux lignes partaient
+      // d'ici séparément ; elles passent maintenant par `saveExpense`, le seul
+      // endroit qui les apparie — si bien qu'une dépense saisie depuis le
+      // tableau de bord se corrige et s'efface ensuite comme les autres.
+      void saveExpense({ name: cashLabel.trim(), amount, date: cashDate });
     } else {
       cashMove(cashKind, amount, cashLabel.trim(), cashDate);
     }
