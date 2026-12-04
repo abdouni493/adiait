@@ -366,7 +366,16 @@ function StudentFiche({
    *    quand le club accorde une remise sur le frais d'entrée lui-même. Absent =
    *    le tarif ordinaire du créneau.
    */
-  const [engagementWaived, setEngagementWaived] = useState<string[]>([]);
+  /** Les emplois dont l'engagement était DÉJÀ désactivé sur la fiche rouverte. */
+  const initialWaived = useMemo(
+    () =>
+      Object.entries(editing?.subscriptionDates ?? {})
+        .filter(([, d]) => d?.engagementWaived)
+        .map(([subId]) => subId),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const [engagementWaived, setEngagementWaived] = useState<string[]>(initialWaived);
   const [engagementTotal, setEngagementTotal] = useState<Record<string, number>>({});
   /**
    * OÙ LA RÉCEPTION EN EST dans le catalogue : le niveau (« catégorie ») et
@@ -684,6 +693,23 @@ function StudentFiche({
   const engagementAmountOf = (subId: string) =>
     Math.min(positiveMoney(engagementPaid[subId] ?? engagementFeeOf(subId)), engagementFeeOf(subId));
 
+  /**
+   * LA DÉCISION DE L'ÉCRAN SUR L'ENGAGEMENT D'UN CRÉNEAU, telle que le magasin
+   * la comprend :
+   *  - `null`      : désactivé (rien n'est porté, et c'est retenu sur la fiche),
+   *  - un montant  : réduit, ou RÉACTIVÉ après avoir été désactivé,
+   *  - `undefined` : rien de particulier — le tarif du créneau.
+   */
+  const engagementOverrideFor = (subId: string): number | null | undefined => {
+    if (engagementWaivedOf(subId)) return null;
+    if (engagementTotal[subId] != null) {
+      return Math.min(positiveMoney(engagementTotal[subId]), engagementBaseFeeOf(subId));
+    }
+    // Désactivé sur la fiche, réactivé ici : il faut le dire explicitement.
+    if (initialWaived.includes(subId)) return engagementBaseFeeOf(subId);
+    return undefined;
+  };
+
   /** Active/desactive l'engagement de ce creneau (geste commercial a la creation). */
   const toggleEngagementWaived = (subId: string) =>
     setEngagementWaived((prev) => {
@@ -738,10 +764,13 @@ function StudentFiche({
   const settleEngagements = async (studentId: string, day: string) => {
     const lines: { chargeId: string; amount: number }[] = [];
     const fresh = useData.getState().studentCharges;
+    /** ce que la réception a annoncé avoir encaissé sur les engagements */
+    let expected = 0;
     for (const subId of paidSubIds) {
-      if (!engagementChecked(subId)) continue;
+      if (engagementWaivedOf(subId) || !engagementChecked(subId)) continue;
       const amount = engagementAmountOf(subId);
       if (amount <= 0) continue;
+      expected += amount;
       const charge = fresh.find(
         (c) =>
           c.studentId === studentId &&
@@ -751,14 +780,14 @@ function StudentFiche({
       );
       if (charge) lines.push({ chargeId: charge.id, amount });
     }
-    if (lines.length === 0) return { paid: 0 };
+    if (lines.length === 0) return { paid: 0, expected };
     const res = await db.payStudentCharges({
       studentId,
       lines,
       date: day,
-      description: "Engagement reglé à l'inscription",
+      description: isEdit ? "Engagement reglé (fiche modifiée)" : "Engagement reglé à l'inscription",
     });
-    return { paid: res.paid ?? 0 };
+    return { paid: res.paid ?? 0, expected };
   };
 
   /**
@@ -868,7 +897,14 @@ function StudentFiche({
         // aujourd'hui, et il en SORT sans rien perdre de son historique.
         for (const subId of subIds) {
           if (editing.subscriptionIds.includes(subId)) continue;
-          await subscribeStudent({ studentId: editing.id, subscriptionId: subId, date: arrivalDay });
+          // Un créneau qui ARRIVE porte son engagement — avec ce que l'écran en a
+          // décidé (désactivé, réduit), et non le tarif plein d'office.
+          await subscribeStudent({
+            studentId: editing.id,
+            subscriptionId: subId,
+            date: arrivalDay,
+            engagementOverride: engagementOverrideFor(subId),
+          });
         }
         for (const subId of editing.subscriptionIds) {
           if (subIds.includes(subId)) continue;
@@ -889,17 +925,69 @@ function StudentFiche({
           });
         }
 
-        // Un emploi coche a l'instant a porte son engagement : ce que la
-        // famille verse dessus s'encaisse ici, comme a la creation.
-        await settleEngagements(editing.id, arrivalDay);
+        /**
+         * L'ENGAGEMENT D'UN CRÉNEAU QU'IL SUIVAIT DÉJÀ.
+         *
+         * C'était LA faille : la fiche rouverte proposait « Engagement payé »
+         * sur un créneau dont l'engagement n'avait jamais été porté (désactivé à
+         * la création, ou tarif fixé après coup). On saisissait le montant,
+         * on enregistrait… et le règlement cherchait un frais qui n'existait
+         * pas : rien n'était écrit — ni versement, ni caisse — et la fiche
+         * disait « enregistrée ». Le frais est maintenant porté D'ABORD, avec ce
+         * que l'écran en a décidé, puis le versement s'encaisse dessus.
+         *
+         * Un créneau qu'on n'a pas touché ici (rien coché, montant inchangé)
+         * n'est pas engagé en douce : rouvrir une fiche pour corriger un numéro
+         * ne crée pas de dette.
+         */
+        const existingToEngage = subIds.filter(
+          (subId) =>
+            editing.subscriptionIds.includes(subId) &&
+            !engagementAlreadyCharged(subId) &&
+            engagementBaseFeeOf(subId) > 0 &&
+            (engagementChecked(subId) ||
+              engagementTotal[subId] != null ||
+              engagementWaivedOf(subId) !== initialWaived.includes(subId)),
+        );
+        if (existingToEngage.length > 0) {
+          const overrides: Record<string, number | null | undefined> = {};
+          for (const subId of existingToEngage) {
+            const o = engagementOverrideFor(subId);
+            // Coché « payé » sans montant modifié : le tarif du créneau, dit
+            // explicitement pour qu'un ancien « désactivé » soit bien levé.
+            overrides[subId] = o === undefined ? engagementBaseFeeOf(subId) : o;
+          }
+          await db.applyEngagementCharges(editing.id, existingToEngage, arrivalDay, overrides);
+        }
 
+        // Ce que la famille verse sur ces engagements s'encaisse ici — et entre
+        // dans la caisse, avec son reçu dans l'historique du chevalier.
+        const engagementSettled = await settleEngagements(editing.id, arrivalDay);
+
+        // Jamais plus de « Fiche enregistrée » sur un versement qui n'a pas été
+        // écrit : si une part de ce qui a été annoncé n'a pas pu être encaissée,
+        // on le dit, montant à l'appui.
+        if (engagementSettled.expected > engagementSettled.paid + 0.001) {
+          addToast({
+            type: "warning",
+            title: "Engagement non encaissé en totalité",
+            message: `${formatDA(engagementSettled.paid)} encaissés sur ${formatDA(
+              engagementSettled.expected,
+            )} annoncés — le reste n'était pas dû sur ces créneaux. Vérifiez dans « Payer & recharger ».`,
+            studentName: `${firstName} ${lastName}`,
+          });
+        }
+
+        const extras = [
+          totalSold > 0 ? `${formatDA(totalSold)} versés sur les soldes` : "",
+          engagementSettled.paid > 0
+            ? `engagement ${formatDA(engagementSettled.paid)} encaissé (caisse)`
+            : "",
+        ].filter(Boolean);
         addToast({
           type: "success",
           title: "Fiche enregistrée",
-          message:
-            totalSold > 0
-              ? `${subIds.length} emploi(s) du temps · ${formatDA(totalSold)} versés en plus.`
-              : `${subIds.length} emploi(s) du temps.`,
+          message: `${subIds.length} emploi(s) du temps${extras.length ? ` · ${extras.join(" · ")}` : ""}.`,
           studentName: `${firstName} ${lastName}`,
         });
         setBusy(false);
@@ -1114,12 +1202,8 @@ function StudentFiche({
       // (null, aucun frais porté) ou réduit (un montant, au lieu du tarif).
       const engagementOverrides: Record<string, number | null> = {};
       for (const subId of subIds) {
-        if (engagementWaivedOf(subId)) engagementOverrides[subId] = null;
-        else if (engagementTotal[subId] != null)
-          engagementOverrides[subId] = Math.min(
-            positiveMoney(engagementTotal[subId]),
-            engagementBaseFeeOf(subId),
-          );
+        const o = engagementOverrideFor(subId);
+        if (o !== undefined) engagementOverrides[subId] = o;
       }
       const engagements = await db.applyEngagementCharges(
         studentId,
@@ -1130,6 +1214,16 @@ function StudentFiche({
       // Ce que la famille verse DESSUS, dans le meme geste : le reste part en
       // dette sur sa fiche et continue d'alerter jusqu'a ce qu'il soit solde.
       const engagementSettled = await settleEngagements(studentId, arrivalDay);
+      if (engagementSettled.expected > engagementSettled.paid + 0.001) {
+        addToast({
+          type: "warning",
+          title: "Engagement non encaissé en totalité",
+          message: `${formatDA(engagementSettled.paid)} encaissés sur ${formatDA(
+            engagementSettled.expected,
+          )} annoncés. Vérifiez dans « Payer & recharger ».`,
+          studentName: `${firstName} ${lastName}`,
+        });
+      }
 
       // L'AVANCE est créditée sur son propre emploi, à la carte où le chevalier ENTRE :
       // un enfant inscrit en M2 paie pour M2, jamais pour une carte qu'il a
@@ -2141,8 +2235,12 @@ function StudentFiche({
 
                             {!engagementWaivedOf(subId) && !engagementChecked(subId) && (
                               <p className="mt-1 text-[9px] font-semibold text-warning">
-                                Non coché : les {formatDA(engagementFeeOf(subId))} partent en dette
-                                sur sa fiche, et l&apos;alerte le rappellera à chaque passage.
+                                {isEdit &&
+                                editing?.subscriptionIds.includes(subId) &&
+                                engagementTotal[subId] == null &&
+                                !initialWaived.includes(subId)
+                                  ? "Rien n'est encaissé ni porté tant que vous ne cochez pas « Engagement payé » (ou ne modifiez pas son montant)."
+                                  : `Non coché : les ${formatDA(engagementFeeOf(subId))} partent en dette sur sa fiche, et l'alerte le rappellera à chaque passage.`}
                               </p>
                             )}
                           </div>

@@ -34,6 +34,7 @@ import {
   cashSearchText,
   cashTotals,
   cashTypeLabel,
+  matchesCashSearch,
 } from "@/lib/cash";
 import type { CashCategory, CashTransaction, CashTxType } from "@/lib/types";
 
@@ -50,6 +51,8 @@ export interface CashDrillDownProps {
   balances: Map<string, number>;
   /** la pièce derrière un mouvement — chevalier, carte, dépense, règlement */
   detailOf: (tx: CashTransaction) => string;
+  /** le détail + ce que la recherche doit trouver sans l'afficher (téléphones, parent) */
+  searchDetailOf?: (tx: CashTransaction) => string;
   categories: CashCategory[];
   /** la période que la carte couvrait, dite en clair sous le titre */
   periodLabel?: string;
@@ -86,6 +89,7 @@ export function CashDrillDown({
   transactions,
   balances,
   detailOf,
+  searchDetailOf,
   categories,
   periodLabel,
 }: CashDrillDownProps) {
@@ -94,9 +98,9 @@ export function CashDrillDown({
   /** La liste, du plus récent au plus ancien — l'ordre dans lequel on relit
    *  une caisse. Le solde affiché reste celui du cumul RÉEL, pas de la liste. */
   const rows = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     return transactions
-      .filter((tx) => !q || cashSearchText(tx, categories, detailOf(tx)).includes(q))
+      .filter((tx) => !q || matchesCashSearch(cashSearchText(tx, categories, (searchDetailOf ?? detailOf)(tx)), q))
       .slice()
       .sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
     // eslint-disable-next-line react-hooks/exhaustive-deps

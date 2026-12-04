@@ -513,7 +513,7 @@ export function cashSearchText(
   const category = tx.categoryId
     ? categories.find((c) => c.id === tx.categoryId)?.name ?? ""
     : "";
-  return [
+  const raw = [
     tx.description,
     cashTypeLabel(tx.type),
     tx.type,
@@ -525,6 +525,77 @@ export function cashSearchText(
   ]
     .join(" ")
     .toLowerCase();
+  // Le texte tel quel, puis sa forme NORMALISÉE : accents, variantes des
+  // lettres arabes, chiffres arabes… — c'est elle que `matchesCashSearch` lit.
+  return `${raw} ${normalizeSearch(raw)}`;
+}
+
+/** Les signes invisibles de mise en page (sens d'écriture, espaces de largeur nulle). */
+const INVISIBLES = /[​-‏‪-‮⁦-⁩﻿]/g;
+/** Les voyelles et signes diacritiques arabes, la hamza suscrite comprise. */
+const ARABIC_MARKS = /[ؐ-ًؚ-ٰٟۖ-ۭ]/g;
+
+/**
+ * UN TEXTE RAMENÉ À CE QU'ON TAPE AU CLAVIER, pour que la recherche trouve.
+ *
+ * Un nom s'écrit de dix façons et la caisse ne doit en rater aucune :
+ *  - les accents disparaissent (« Équipement » = « equipement ») ;
+ *  - l'arabe est ramené à ses lettres de base : أ إ آ ٱ → ا, ى ئ → ي, ؤ → و,
+ *    ة → ه, sans voyelles (harakat) ni tatweel (ـ) — « إلياس » se trouve en
+ *    tapant « الياس », « داوود » reste « داوود » ;
+ *  - les chiffres arabes (٠١٢…) deviennent 0 1 2… — un téléphone saisi sur un
+ *    clavier arabe se retrouve ;
+ *  - les marques invisibles de sens d'écriture, qu'un copier-coller glisse
+ *    dans un nom arabe, sont retirées ;
+ *  - casse et espaces multiples ne comptent plus.
+ */
+export function normalizeSearch(input: string): string {
+  return (input ?? "")
+    .normalize("NFKD")
+    .replace(/[̀-ͯ]/g, "")
+    .replace(ARABIC_MARKS, "")
+    .replace(INVISIBLES, "")
+    .replace(/ـ/g, "")
+    .replace(/[آأإٱ]/g, "ا")
+    .replace(/[ىئ]/g, "ي")
+    .replace(/ؤ/g, "و")
+    .replace(/ة/g, "ه")
+    .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+    .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0))
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * LES FORMES SOUS LESQUELLES ON CHERCHE UN TÉLÉPHONE : tel quel, chiffres
+ * collés (« 0770 93 70 30 » → « 0770937030 »), et en international
+ * (« 213770937030 ») — et inversement.
+ */
+export function phoneSearchForms(phone?: string): string[] {
+  const compact = normalizeSearch(phone ?? "").replace(/\D/g, "");
+  if (!compact) return [];
+  const forms = new Set([compact]);
+  if (compact.startsWith("213")) forms.add(`0${compact.slice(3)}`);
+  else if (compact.startsWith("0")) forms.add(`213${compact.slice(1)}`);
+  return [...forms];
+}
+
+/**
+ * LA LIGNE RÉPOND-ELLE À LA RECHERCHE ?
+ *
+ * Chaque MOT tapé doit s'y trouver, dans n'importe quel ordre : « اداود الياس »
+ * trouve « الياس اداود », « engagement yacine » trouve « Frais « Engagement » —
+ * Yacine Amrani ». Un « + » de numéro international est ignoré.
+ */
+export function matchesCashSearch(haystack: string, query: string): boolean {
+  const tokens = normalizeSearch(query)
+    .split(" ")
+    .map((t) => (/^\+\d/.test(t) ? t.slice(1) : t))
+    .filter(Boolean);
+  if (tokens.length === 0) return true;
+  const text = normalizeSearch(haystack);
+  return tokens.every((t) => text.includes(t));
 }
 
 // =============================================================================
@@ -547,6 +618,61 @@ export function cashSearchText(
  */
 export function expenseCashId(expenseId: string): string {
   return `csh-exp-${expenseId}`;
+}
+
+// =============================================================================
+//  LE LIEN ENTRE UN VERSEMENT DE CHEVALIER ET SA LIGNE DE CAISSE
+// =============================================================================
+
+const PAYMENT_CASH_PREFIX = "csh-pay-";
+const PAYMENT_CASH_CLUB_SUFFIX = "--club";
+
+/**
+ * L'IDENTIFIANT DE CAISSE D'UN VERSEMENT DE CHEVALIER — DÉDUIT, PAS STOCKÉ.
+ *
+ * La ligne de caisse et la ligne d'historique du chevalier n'étaient reliées
+ * que par « même seconde, même montant ». Deux frais de même montant réglés
+ * d'un seul clic (un engagement et une tenue à 3 000 DA) se confondaient, et la
+ * caisse pouvait annoncer le mauvais chevalier ou n'en annoncer aucun — la
+ * recherche par son nom ou son téléphone ne trouvait alors rien.
+ *
+ * Le lien est maintenant la CLÉ PRIMAIRE elle-même, comme pour les dépenses :
+ * aucune colonne à ajouter. `side = "club"` désigne la sortie qui finance une
+ * dette avancée par le club (le pendant `student_debt` du même versement).
+ */
+export function studentPaymentCashId(paymentId: string, side?: "club"): string {
+  return `${PAYMENT_CASH_PREFIX}${paymentId}${side === "club" ? PAYMENT_CASH_CLUB_SUFFIX : ""}`;
+}
+
+/** Le versement qu'une ligne de caisse porte, quand elle a été écrite liée. */
+export function paymentIdOfCashRow(cashId: string): string | undefined {
+  if (!cashId.startsWith(PAYMENT_CASH_PREFIX)) return undefined;
+  const rest = cashId.slice(PAYMENT_CASH_PREFIX.length);
+  return rest.endsWith(PAYMENT_CASH_CLUB_SUFFIX)
+    ? rest.slice(0, -PAYMENT_CASH_CLUB_SUFFIX.length)
+    : rest;
+}
+
+/**
+ * LA LIGNE DE CAISSE D'UN VERSEMENT : par son identifiant déduit d'abord, puis
+ * — pour les lignes écrites avant ce lien — par le repère historique « même
+ * horodatage, même montant ».
+ */
+export function cashRowForPayment(
+  payment: { id: string; date: string; amountPaid: number },
+  cash: readonly CashTransaction[],
+): CashTransaction | undefined {
+  const linked = cash.find((c) => c.id === studentPaymentCashId(payment.id));
+  if (linked) return linked;
+  const amount = money(payment.amountPaid || 0);
+  if (amount <= 0) return undefined;
+  return cash.find(
+    (c) =>
+      c.type === "student_payment" &&
+      !paymentIdOfCashRow(c.id) &&
+      c.date === payment.date &&
+      money(c.amount) === amount,
+  );
 }
 
 /** Le libellé d'une dépense, réduit à ce qui permet de la reconnaître. */
