@@ -1005,6 +1005,13 @@ export interface SubscriptionDates {
    */
   placementSeances?: { date: string; slot?: number; carteCode: string; seanceIndex: number }[];
   /**
+   * L'ENGAGEMENT DE CET EMPLOI A ÉTÉ DÉSACTIVÉ pour ce chevalier (geste
+   * commercial, chevalier déjà équipé). Aucun frais d'entrée ne lui est porté
+   * sur ce créneau — ni à la création, ni quand on rouvre sa fiche, ni quand il
+   * y est réinscrit. Stocké dans `subscription_dates` (JSON) : aucune colonne.
+   */
+  engagementWaived?: boolean;
+  /**
    * The day reception took the student OFF this emploi du temps. The block is
    * KEPT when he leaves — only `subscriptionIds` loses the module — so his
    * présences, ses paiements et son solde restent lisibles sur sa fiche, datés

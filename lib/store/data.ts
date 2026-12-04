@@ -27,9 +27,12 @@ import { money, positiveMoney, formatDA } from "@/lib/utils";
 import { carriesCartes, carteLayout, nextSessionDay, sessionSeances } from "@/lib/cartes";
 import {
   cashRowForExpense,
+  cashRowForPayment,
   expenseCashDescription,
   expenseCashId,
   expenseForCashRow,
+  paymentIdOfCashRow,
+  studentPaymentCashId,
 } from "@/lib/cash";
 import type {
   AbsencePenalty,
@@ -1066,6 +1069,11 @@ interface DataActions {
     subscriptionId: string;
     /** the day he comes in on (defaults to today) */
     date?: string;
+    /**
+     * Ce que l'écran a décidé pour l'engagement de ce créneau : `null` =
+     * désactivé, un montant = réduit, absent = le tarif du créneau.
+     */
+    engagementOverride?: number | null;
   }) => Promise<{ ok: boolean; monthCode?: string; slotIndex?: number }>;
   /**
    * Takes a student OFF one emploi du temps. His history stays untouched —
@@ -2454,7 +2462,7 @@ export const useData = create<DataStore>((set, get) => ({
         : [
             {
               ...authorStamp(),
-              id: uid("csh"),
+              id: studentPaymentCashId(payment.id),
               type: "student_payment" as const,
               amount: credit,
               date: now,
@@ -2467,7 +2475,7 @@ export const useData = create<DataStore>((set, get) => ({
               ? [
                   {
                     ...authorStamp(),
-                    id: uid("csh"),
+                    id: studentPaymentCashId(payment.id, "club"),
                     type: "student_debt" as const,
                     amount: -credit,
                     date: now,
@@ -2524,12 +2532,27 @@ export const useData = create<DataStore>((set, get) => ({
     const day = date || dateKey(new Date());
     const rows: StudentCharge[] = [];
     let total = 0;
+    const studentNow = db.students.find((s) => s.id === studentId);
+    /** emplois dont le drapeau « engagement désactivé » change : id -> valeur */
+    const waiveFlags = new Map<string, boolean>();
 
     for (const subId of [...new Set(subscriptionIds)]) {
       const sub = db.subscriptions.find((s) => s.id === subId);
+      const hasOverride = !!overrides && subId in overrides && overrides[subId] !== undefined;
       const override = overrides?.[subId];
-      // Engagement DÉSACTIVÉ pour cet emploi : rien n'est porté au compte.
-      if (override === null) continue;
+      const waivedBefore = !!studentNow?.subscriptionDates?.[subId]?.engagementWaived;
+      // Engagement DÉSACTIVÉ pour cet emploi : rien n'est porté au compte, et
+      // la décision est RETENUE sur sa fiche — rouvrir la fiche ou le
+      // réinscrire ne la fait pas réapparaître.
+      if (override === null) {
+        if (!waivedBefore) waiveFlags.set(subId, true);
+        continue;
+      }
+      // Pas de consigne explicite ici, mais il a déjà été désactivé : on respecte
+      // ce choix (c'est le cas de `subscribeStudent`, qui ne sait rien de l'écran).
+      if (!hasOverride && waivedBefore) continue;
+      // Une consigne explicite (montant) RÉACTIVE un engagement désactivé.
+      if (hasOverride && waivedBefore) waiveFlags.set(subId, false);
       // Engagement RÉDUIT : on porte le montant choisi au lieu du tarif du créneau.
       const fee =
         override != null
@@ -2565,6 +2588,22 @@ export const useData = create<DataStore>((set, get) => ({
         paid: false,
         createdAt: new Date().toISOString(),
       });
+    }
+
+    if (waiveFlags.size > 0) {
+      set((state) => ({
+        students: state.students.map((st) => {
+          if (st.id !== studentId) return st;
+          const dates = { ...(st.subscriptionDates ?? {}) };
+          for (const [subId, waived] of waiveFlags) {
+            const entry = { ...(dates[subId] ?? {}) };
+            if (waived) entry.engagementWaived = true;
+            else delete entry.engagementWaived;
+            dates[subId] = entry;
+          }
+          return { ...st, subscriptionDates: dates };
+        }),
+      }));
     }
 
     if (rows.length === 0) return { ok: true, written: 0, total: 0 };
@@ -2710,11 +2749,15 @@ export const useData = create<DataStore>((set, get) => ({
       payments.push(payment);
       cashRows.push({
         ...authorStamp(),
-        id: uid("csh"),
+        id: studentPaymentCashId(payment.id),
         type: "student_payment",
         amount: take,
         date: now,
-        description: `Frais « ${charge.name} » — ${studentLabel}`,
+        // Le libellé dit QUOI (l'engagement, la tenue…), POUR QUEL créneau et
+        // POUR QUI : la caisse se lit et se cherche sans ouvrir la fiche.
+        description: `Frais « ${charge.name} »${
+          charge.subscriptionId ? ` (${subscriptionTitleOf(db, charge.subscriptionId)})` : ""
+        } — ${studentLabel}`,
       });
 
       const nextPaid = money(already + take);
@@ -2932,7 +2975,7 @@ export const useData = create<DataStore>((set, get) => ({
           ...state.cash,
           {
             ...authorStamp(),
-            id: uid("csh"),
+            id: studentPaymentCashId(receipt.id),
             type: "student_payment" as const,
             amount: settled,
             date: now,
@@ -2940,7 +2983,7 @@ export const useData = create<DataStore>((set, get) => ({
           },
           {
             ...authorStamp(),
-            id: uid("csh"),
+            id: studentPaymentCashId(receipt.id, "club"),
             type: "student_debt" as const,
             amount: -settled,
             date: now,
@@ -4673,7 +4716,7 @@ export const useData = create<DataStore>((set, get) => ({
             ...state.cash,
             {
               ...authorStamp(),
-              id: uid("csh"),
+              id: studentPaymentCashId(payment.id),
               type: "student_payment" as const,
               amount: paid,
               date: now,
@@ -4763,7 +4806,7 @@ export const useData = create<DataStore>((set, get) => ({
         ...state.cash,
         {
           ...authorStamp(),
-          id: uid("csh"),
+          id: studentPaymentCashId(receipt.id),
           type: "student_payment" as const,
           amount: settled,
           date: now,
@@ -4824,7 +4867,7 @@ export const useData = create<DataStore>((set, get) => ({
         ...state.cash,
         {
           ...authorStamp(),
-          id: uid("csh"),
+          id: studentPaymentCashId(receipt.id),
           type: "student_payment" as const,
           amount: settled,
           date: now,
@@ -4857,7 +4900,7 @@ export const useData = create<DataStore>((set, get) => ({
     };
   },
 
-  subscribeStudent: async ({ studentId, subscriptionId, date }) => {
+  subscribeStudent: async ({ studentId, subscriptionId, date, engagementOverride }) => {
     const db = get();
     const student = db.students.find((s) => s.id === studentId);
     const sub = db.subscriptions.find((s) => s.id === subscriptionId);
@@ -4894,7 +4937,12 @@ export const useData = create<DataStore>((set, get) => ({
 
     // Rejoindre un créneau, c'est s'y ENGAGER : le frais d'entrée de cet emploi
     // du temps est porté au compte du chevalier, une fois et une seule.
-    await get().applyEngagementCharges(studentId, [subscriptionId], day);
+    await get().applyEngagementCharges(
+      studentId,
+      [subscriptionId],
+      day,
+      engagementOverride !== undefined ? { [subscriptionId]: engagementOverride } : undefined,
+    );
 
     return { ok: true, monthCode: point.monthCode, slotIndex: point.slotIndex };
   },
@@ -4945,14 +4993,11 @@ export const useData = create<DataStore>((set, get) => ({
         e.studentId === payment.studentId &&
         (payment.enrollmentId ? e.id === payment.enrollmentId : e.subscriptionId === payment.subscriptionId),
     );
-    // The caisse row written alongside carries the very same timestamp and
-    // amount — that is what identifies it, no extra column needed.
-    const cashRow =
-      credit > 0
-        ? db.cash.find(
-            (c) => c.type === "student_payment" && c.date === payment.date && c.amount === credit,
-          )
-        : undefined;
+    // La ligne de caisse écrite avec lui : par son identifiant déduit, ou —
+    // lignes d'avant ce lien — par le même horodatage et le même montant.
+    const cashRow = credit > 0 ? cashRowForPayment(payment, db.cash) : undefined;
+    // La sortie qui finançait une dette avancée par le club part avec lui.
+    const clubRowId = studentPaymentCashId(payment.id, "club");
     const balanceAfter = money((enrollment?.balance ?? 0) - credit);
 
     set((state) => ({
@@ -4962,7 +5007,7 @@ export const useData = create<DataStore>((set, get) => ({
             e.id === enrollment.id ? { ...e, balance: money((e.balance ?? 0) - credit) } : e,
           )
         : state.enrollments,
-      cash: cashRow ? state.cash.filter((c) => c.id !== cashRow.id) : state.cash,
+      cash: state.cash.filter((c) => c.id !== cashRow?.id && c.id !== clubRowId),
     }));
 
     return { ok: true, balance: balanceAfter, amount: credit };
@@ -4986,9 +5031,7 @@ export const useData = create<DataStore>((set, get) => ({
         e.studentId === payment.studentId &&
         (payment.enrollmentId ? e.id === payment.enrollmentId : e.subscriptionId === payment.subscriptionId),
     );
-    const cashRow = db.cash.find(
-      (c) => c.type === "student_payment" && c.date === payment.date && c.amount === before,
-    );
+    const cashRow = cashRowForPayment({ ...payment, amountPaid: before }, db.cash);
     const nextDate = fields.date
       ? fields.date.length === 10
         ? `${fields.date}T${payment.date.slice(11) || "12:00:00.000Z"}`
@@ -5463,14 +5506,47 @@ export const useData = create<DataStore>((set, get) => ({
      * club…) s'effacent simplement.
      */
     if (row.type === "student_payment") {
-      const pay = db.payments.find(
-        (p) =>
-          p.type === "subscription_payment" &&
-          p.date === row.date &&
-          money(p.amountPaid) === money(row.amount),
-      );
-      if (pay) {
+      // Le versement porté par l'identifiant de la ligne, sinon (lignes d'avant
+      // ce lien) le repère historique « même horodatage, même montant ».
+      const linkedId = paymentIdOfCashRow(row.id);
+      const pay = linkedId
+        ? db.payments.find((p) => p.id === linkedId)
+        : db.payments.find(
+            (p) =>
+              p.type === "subscription_payment" &&
+              p.date === row.date &&
+              money(p.amountPaid) === money(row.amount),
+          );
+      if (pay && pay.type === "subscription_payment") {
         return get().deleteStudentPayment(pay.id);
+      }
+
+      /**
+       * UN RÈGLEMENT DE FRAIS (engagement, tenue, livre…) S'EFFACE DES DEUX
+       * CÔTÉS AUSSI. N'effacer que la ligne de caisse laissait le frais « payé »
+       * sur la fiche — l'engagement disparaissait des alertes sans que l'argent
+       * soit nulle part. Le versement part, et le frais retrouve ce qu'il doit.
+       */
+      if (pay && pay.chargeId) {
+        const charge = db.studentCharges.find((c) => c.id === pay.chargeId);
+        const taken = money(pay.amountPaid || 0);
+        set((state) => ({
+          payments: state.payments.filter((p) => p.id !== pay.id),
+          cash: state.cash.filter((c) => c.id !== row.id),
+          studentCharges: charge
+            ? state.studentCharges.map((c) => {
+                if (c.id !== charge.id) return c;
+                const paidAmount = positiveMoney((c.paidAmount ?? 0) - taken);
+                return {
+                  ...c,
+                  paidAmount,
+                  paid: paidAmount >= c.amount,
+                  paymentId: c.paymentId === pay.id ? undefined : c.paymentId,
+                };
+              })
+            : state.studentCharges,
+        }));
+        return { ok: true };
       }
     }
 

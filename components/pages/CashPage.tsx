@@ -81,14 +81,18 @@ import {
   cashTypeLabel,
   inRange,
   localDay,
+  matchesCashSearch,
   pairExpenseCash,
+  paymentIdOfCashRow,
   periodRange,
+  phoneSearchForms,
   runningBalances,
   signedCashAmount,
 } from "@/lib/cash";
 import {
   carteShort,
   cashByCategory,
+  chargeRemaining,
   formatDateFr,
   formatDays,
   groupName,
@@ -98,6 +102,7 @@ import {
   registrationNumberOf,
   sessionTimeLabel,
   studentName,
+  subscriptionTitleOf,
 } from "@/lib/helpers";
 import { formatDA } from "@/lib/utils";
 import { useCan } from "@/lib/usePermissions";
@@ -286,8 +291,23 @@ export function CashPage() {
      * carte, le même reste. Le montant tranche, et chaque versement n'est
      * consommé qu'UNE fois.
      */
+    /**
+     * LE LIEN EXACT D'ABORD. Une ligne écrite depuis ce correctif porte dans
+     * son identifiant le versement qu'elle encaisse (`csh-pay-<id>`) : on le
+     * lit tel quel, sans deviner. Ces versements-là sont retirés du repère
+     * « seconde + montant », réservé aux lignes plus anciennes, pour qu'aucune
+     * ancienne ligne ne puisse les revendiquer.
+     */
+    const paymentById = new Map(payments.map((p) => [p.id, p]));
+    const linkedPaymentIds = new Set<string>();
+    for (const c of cash) {
+      const pid = paymentIdOfCashRow(c.id);
+      if (pid) linkedPaymentIds.add(pid);
+    }
+
     const paymentsByKey = new Map<string, Array<(typeof payments)[number]>>();
     for (const pmt of payments) {
+      if (linkedPaymentIds.has(pmt.id)) continue;
       const second = Math.floor(new Date(pmt.date).getTime() / 1000);
       const key = `${second}|${Math.abs(Math.round(pmt.amountPaid * 100))}`;
       const list = paymentsByKey.get(key);
@@ -323,6 +343,11 @@ export function CashPage() {
     );
 
     const out = new Map<string, string>();
+    /** ce que la recherche doit AUSSI trouver sans l'afficher : les autres
+     *  écritures d'un téléphone, le parent et son numéro */
+    const extra = new Map<string, string>();
+    const chargeById = new Map(db.studentCharges.map((c) => [c.id, c]));
+    const parentById = new Map(db.parents.map((p) => [p.id, p]));
 
     // L'ordre compte : `takePayment` consomme, donc on apparie du plus ancien
     // au plus récent — le même ordre dans lequel les deux lignes ont été
@@ -366,16 +391,54 @@ export function CashPage() {
                 .join(" · ");
         }
       } else if (tx.type === "student_payment" || tx.type === "student_debt") {
-        const near = takePayment(tx);
+        const linkedId = paymentIdOfCashRow(tx.id);
+        const near = linkedId ? paymentById.get(linkedId) : takePayment(tx);
         if (near) {
           const stu = studentById.get(near.studentId);
+          const charge = near.chargeId ? chargeById.get(near.chargeId) : undefined;
+          // CE QUE LE VERSEMENT PAIE : un frais (l'engagement, une tenue…) avec
+          // son créneau, ou la cotisation d'un emploi du temps et sa carte.
+          const subId = charge?.subscriptionId ?? near.subscriptionId;
+          const what = charge
+            ? `${charge.name}${subId ? ` — ${subscriptionTitleOf(db, subId)}` : ""}`
+            : near.type === "debt_payment"
+              ? "Règlement de dette"
+              : subId
+                ? subscriptionTitleOf(db, subId)
+                : "";
+          const left = charge
+            ? chargeRemaining(charge) > 0
+              ? `reste ${formatDA(chargeRemaining(charge))} sur ${charge.name.toLowerCase()}`
+              : `${charge.name.toLowerCase()} soldé`
+            : near.rest > 0
+              ? `reste ${formatDA(near.rest)}`
+              : "soldé";
           text = [
-            stu ? `${stu.firstName} ${stu.lastName}` : "Chevalier",
-            near.monthCode ? monthCodeLabel(near.monthCode) : "",
-            near.rest > 0 ? `reste ${formatDA(near.rest)}` : "soldé",
+            stu ? `${stu.firstName} ${stu.lastName}`.trim() : "Chevalier",
+            stu ? `N° ${registrationNumberOf(db, stu)}` : "",
+            stu?.phone ? `☎ ${stu.phone}` : "",
+            what,
+            near.monthCode && !charge ? monthCodeLabel(near.monthCode) : "",
+            left,
           ]
             .filter(Boolean)
             .join(" · ");
+
+          if (stu) {
+            const parent = stu.parentId ? parentById.get(stu.parentId) : undefined;
+            extra.set(
+              tx.id,
+              [
+                ...phoneSearchForms(stu.phone),
+                ...phoneSearchForms(stu.phone2),
+                parent ? `${parent.firstName} ${parent.lastName}` : "",
+                ...phoneSearchForms(parent?.phone),
+                near.description ?? "",
+              ]
+                .filter(Boolean)
+                .join(" "),
+            );
+          }
         }
       } else if (tx.type === "expense") {
         const exp = expenseByCash.get(tx.id);
@@ -393,11 +456,28 @@ export function CashPage() {
       if (text) out.set(tx.id, text);
     }
 
-    return out;
-  }, [cash, teacherPayments, teachers, payments, students, expenses, db.categories]);
+    return { out, extra };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    cash,
+    teacherPayments,
+    teachers,
+    payments,
+    students,
+    expenses,
+    db.categories,
+    db.studentCharges,
+    db.parents,
+  ]);
 
   const detailOf = useCallback(
-    (tx: CashTransaction) => detailMap.get(tx.id) ?? "",
+    (tx: CashTransaction) => detailMap.out.get(tx.id) ?? "",
+    [detailMap],
+  );
+  /** le détail affiché, plus ce que la recherche doit trouver sans l'afficher */
+  const searchDetailOf = useCallback(
+    (tx: CashTransaction) =>
+      `${detailMap.out.get(tx.id) ?? ""} ${detailMap.extra.get(tx.id) ?? ""}`,
     [detailMap],
   );
 
@@ -405,10 +485,13 @@ export function CashPage() {
    *  comptent eux aussi : un total qui ne correspond pas à ce qu'on voit sous
    *  les yeux est un total qu'on ne peut pas vérifier. */
   const shownTx = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return periodTx;
-    return periodTx.filter((t) => cashSearchText(t, cashCategories, detailOf(t)).includes(q));
-  }, [periodTx, query, cashCategories, detailOf]);
+    if (!query.trim()) return periodTx;
+    // Chaque mot tapé, dans n'importe quel ordre, en arabe comme en français,
+    // téléphone compris — voir `matchesCashSearch`.
+    return periodTx.filter((t) =>
+      matchesCashSearch(cashSearchText(t, cashCategories, searchDetailOf(t)), query),
+    );
+  }, [periodTx, query, cashCategories, searchDetailOf]);
 
   const periodTotals = useMemo(() => cashTotals(shownTx), [shownTx]);
   const buckets = useMemo(() => cashBuckets(shownTx), [shownTx]);
@@ -1476,6 +1559,7 @@ export function CashPage() {
           transactions={drill.transactions}
           balances={balances}
           detailOf={detailOf}
+          searchDetailOf={searchDetailOf}
           categories={cashCategories}
           periodLabel={periodLabel}
         />

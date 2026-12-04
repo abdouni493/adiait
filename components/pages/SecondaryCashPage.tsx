@@ -43,6 +43,7 @@ import { useToast } from "@/lib/store/toast";
 import { useCan } from "@/lib/usePermissions";
 import { formatDA } from "@/lib/utils";
 import { formatDateFr, todayIso } from "@/lib/helpers";
+import { matchesCashSearch } from "@/lib/cash";
 import type { CashTransaction } from "@/lib/types";
 
 export function SecondaryCashPage() {
@@ -80,7 +81,7 @@ export function SecondaryCashPage() {
   );
 
   const rows = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = query.trim();
     return mine
       .filter((t) => {
         const day = t.date.slice(0, 10);
@@ -89,7 +90,7 @@ export function SecondaryCashPage() {
         if (kind === "deposit" && t.amount <= 0) return false;
         if (kind === "withdraw" && t.amount >= 0) return false;
         if (!q) return true;
-        return `${t.description} ${t.amount}`.toLowerCase().includes(q);
+        return matchesCashSearch(`${t.description} ${t.amount} ${t.date.slice(0, 10)}`, q);
       })
       .sort((a, b) => b.date.localeCompare(a.date));
   }, [mine, query, kind, from, to]);
