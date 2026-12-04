@@ -38,13 +38,16 @@ import {
   CheckCircle2,
   Clock,
   Gift,
+  Pencil,
   Plus,
   Receipt,
+  ShieldCheck,
   Wallet,
 } from "lucide-react";
-import type { Student } from "@/lib/types";
+import type { Student, StudentCharge } from "@/lib/types";
 import {
   carteShort,
+  chargeRemaining,
   currentCycleIndex,
   cycleOf,
   cycleSizeOf,
@@ -59,9 +62,11 @@ import {
   soldFor,
   soldStatus,
   studentChargeDebt,
+  studentChargesOf,
   studentListPrice,
   studentMonthPrice,
   studentName,
+  subscriptionTitleOf,
   teacherName,
   todayIso,
 } from "@/lib/helpers";
@@ -105,6 +110,8 @@ export function SoldManagerModal({
   const [receipt, setReceipt] = useState<string | null>(null);
   /** la saisie d'un nouveau frais, ouverte depuis ce même écran */
   const [chargeForm, setChargeForm] = useState(false);
+  /** l'engagement qu'on corrige (réduire son montant) depuis cet écran */
+  const [editEngagement, setEditEngagement] = useState<StudentCharge | null>(null);
 
   /** Everything the student follows, with where his money stands on each. */
   const rows = useMemo(
@@ -156,6 +163,27 @@ export function SoldManagerModal({
   const totalDebt = rows.reduce((s, r) => s + Math.max(0, -r.sold), 0);
   /** ce qu'il doit HORS cotisation : livres, tenues, avances du club… */
   const chargeDebt = studentChargeDebt(db, student.id);
+
+  /**
+   * LES ENGAGEMENTS DE CE CHEVALIER — un par emploi du temps rejoint. On lit
+   * pour chacun ce qu'il coûte, ce qui a déjà été versé et ce qui reste dû, et
+   * on peut en CORRIGER le montant (une réduction accordée après coup) sans
+   * quitter cet écran.
+   */
+  const engagementCharges = useMemo(
+    () => studentChargesOf(db, student.id).filter((c) => c.origin === "engagement"),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [db.studentCharges, student.id],
+  );
+  const engagementTotals = engagementCharges.reduce(
+    (acc, c) => {
+      acc.total += Math.max(0, c.amount);
+      acc.paid += Math.max(0, c.paidAmount ?? 0);
+      acc.rest += chargeRemaining(c);
+      return acc;
+    },
+    { total: 0, paid: 0, rest: 0 },
+  );
 
   const submit = async () => {
     if (!target) return;
@@ -363,6 +391,100 @@ export function SoldManagerModal({
             </div>
           )}
 
+          {/* ---- L'ENGAGEMENT : LE FRAIS D'ENTRÉE DE CHAQUE CRÉNEAU -------
+              On lit, pour chaque emploi du temps rejoint, ce que l'engagement
+              coûte, ce qui a été versé et ce qui reste dû — et l'on peut en
+              CORRIGER le montant (une réduction accordée après coup) sans
+              quitter cet écran. Le règlement, lui, se fait dans le panneau des
+              frais juste dessous, comme pour n'importe quel autre frais. */}
+          {engagementCharges.length > 0 && (
+            <div className="rounded-2xl border border-accent/40 bg-accent-wash/30 p-3">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                <span className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-accent-ink">
+                  <ShieldCheck className="h-3.5 w-3.5" /> Engagement
+                </span>
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="neutral" className="font-mono text-[10px]">
+                    Total {formatDA(engagementTotals.total)}
+                  </Badge>
+                  <Badge tone="success" className="font-mono text-[10px]">
+                    Payé {formatDA(engagementTotals.paid)}
+                  </Badge>
+                  <Badge
+                    tone={engagementTotals.rest > 0 ? "danger" : "success"}
+                    className="font-mono text-[10px]"
+                  >
+                    Reste {formatDA(engagementTotals.rest)}
+                  </Badge>
+                </span>
+              </div>
+
+              <div className="space-y-1.5">
+                {engagementCharges.map((c) => {
+                  const paid = Math.max(0, c.paidAmount ?? 0);
+                  const rest = chargeRemaining(c);
+                  const settled = rest <= 0;
+                  return (
+                    <div
+                      key={c.id}
+                      className="rounded-xl border border-line bg-surface p-2.5"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <strong className="block text-xs text-ink">
+                            {c.subscriptionId
+                              ? subscriptionTitleOf(db, c.subscriptionId)
+                              : c.name}
+                          </strong>
+                          <span className="block text-[10px] text-muted">
+                            {c.description || "Frais d'entrée : tenue, équipement, assurance."}
+                          </span>
+                        </div>
+                        <button
+                          onClick={() => setEditEngagement(c)}
+                          className="flex shrink-0 items-center gap-1 rounded-lg border border-accent/40 bg-surface px-2 py-1 text-[10px] font-bold text-accent-ink transition-colors hover:bg-accent-wash/60"
+                          title="Corriger le montant de l'engagement (réduction)"
+                        >
+                          <Pencil className="h-3 w-3" /> Modifier
+                        </button>
+                      </div>
+                      <div className="mt-2 grid grid-cols-3 gap-1.5 text-center">
+                        <div className="rounded-md bg-canvas/50 px-1.5 py-1">
+                          <span className="block text-[8px] font-semibold uppercase tracking-wide text-muted">
+                            Montant
+                          </span>
+                          <strong className="block text-[11px] text-ink">{formatDA(c.amount)}</strong>
+                        </div>
+                        <div className="rounded-md bg-canvas/50 px-1.5 py-1">
+                          <span className="block text-[8px] font-semibold uppercase tracking-wide text-muted">
+                            Payé
+                          </span>
+                          <strong className="block text-[11px] text-success">{formatDA(paid)}</strong>
+                        </div>
+                        <div className="rounded-md bg-canvas/50 px-1.5 py-1">
+                          <span className="block text-[8px] font-semibold uppercase tracking-wide text-muted">
+                            Reste
+                          </span>
+                          <strong
+                            className={`block text-[11px] ${settled ? "text-success" : "text-danger"}`}
+                          >
+                            {settled ? "Réglé ✔" : formatDA(rest)}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {engagementTotals.rest > 0 && (
+                <p className="mt-2 text-[10px] leading-relaxed text-muted">
+                  Le reste se règle dans «&nbsp;Dettes &amp; frais divers&nbsp;» ci-dessous, avec un
+                  reçu.
+                </p>
+              )}
+            </div>
+          )}
+
           {/* ---- LES FRAIS : LA DETTE QUI N'EST PAS DE LA SCOLARITÉ -------
               Un livre, une tenue, une sortie, ou ce que le club a avancé de sa
               caisse pour débloquer la part d'un entraîneur. Ça se réclame au
@@ -545,6 +667,16 @@ export function SoldManagerModal({
 
       {chargeForm && (
         <ChargeFormModal student={student} onClose={() => setChargeForm(false)} />
+      )}
+
+      {/* Corriger l'engagement — réduire son montant. Le frais garde son
+          origine « engagement » et tout ce qui a déjà été versé dessus. */}
+      {editEngagement && (
+        <ChargeFormModal
+          student={student}
+          charge={editEngagement}
+          onClose={() => setEditEngagement(null)}
+        />
       )}
 
       {receipt && <PrintAsk html={receipt} onClose={() => setReceipt(null)} />}

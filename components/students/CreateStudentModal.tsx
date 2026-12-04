@@ -1626,6 +1626,16 @@ function StudentFiche({
                       présences, soldes et paie compris.
                     </p>
                   )}
+
+                  <p className="flex items-start gap-1.5 rounded-lg border border-accent/30 bg-accent-wash/20 p-2 text-[9.5px] leading-relaxed text-muted">
+                    <ShieldCheck className="mt-0.5 h-3 w-3 shrink-0 text-accent-ink" />
+                    <span>
+                      <strong className="text-ink">Engagement&nbsp;:</strong> plus bas, sur chaque
+                      emploi du temps, vous pouvez <strong className="text-ink">réduire</strong> le
+                      montant de l&apos;engagement de ce chevalier, ou le{" "}
+                      <strong className="text-ink">désactiver</strong> entièrement.
+                    </span>
+                  </p>
                 </div>
               )}
           </FicheSection>
