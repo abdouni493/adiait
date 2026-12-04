@@ -21,9 +21,16 @@ import {
   studentHasDebt,
   studentListPrice,
   subscriptionTitleOf,
+  todayIso,
 } from "@/lib/helpers";
 import { money, positiveMoney, formatDA } from "@/lib/utils";
 import { carriesCartes, carteLayout, nextSessionDay, sessionSeances } from "@/lib/cartes";
+import {
+  cashRowForExpense,
+  expenseCashDescription,
+  expenseCashId,
+  expenseForCashRow,
+} from "@/lib/cash";
 import type {
   AbsencePenalty,
   AccountRequest,
@@ -358,11 +365,18 @@ function addDays(key: string, n: number): string {
  * seconde et l'historique ne saurait plus lequel est venu en premier.
  *
  * Sans date, c'est maintenant : le comportement de toujours.
+ *
+ * `keepTimeFrom` sert à la CORRECTION d'un mouvement : on y passe son
+ * horodatage d'origine, et seul le JOUR change. Sans cela, corriger une faute
+ * de frappe sur un libellé déplaçait la ligne à l'heure de la correction, et
+ * elle changeait de place dans le journal — donc de solde cumulé.
  */
-function isoOn(date?: string): string {
+function isoOn(date?: string, keepTimeFrom?: string): string {
   const now = new Date().toISOString();
-  if (!date) return now;
-  return date.length === 10 ? `${date}T${now.substring(11)}` : new Date(date).toISOString();
+  const time =
+    keepTimeFrom && keepTimeFrom.length > 11 ? keepTimeFrom.substring(11) : now.substring(11);
+  if (!date) return keepTimeFrom || now;
+  return date.length === 10 ? `${date}T${time}` : new Date(date).toISOString();
 }
 
 /** Whole days between two YYYY-MM-DD keys (b - a). */
@@ -1232,6 +1246,55 @@ interface DataActions {
     categoryId?: string,
     caisse?: CaisseKind,
   ) => void;
+
+  // -------------------------------------------------------------------------
+  //  LES DÉPENSES DU CLUB — et la sortie de caisse qui va avec
+  // -------------------------------------------------------------------------
+  /**
+   * ÉCRIT OU CORRIGE UNE DÉPENSE, ET SA SORTIE DE CAISSE AVEC ELLE.
+   *
+   * Une dépense et sa ligne de caisse sont une seule chose vue de deux écrans.
+   * L'écran des dépenses les écrivait séparément et ne corrigeait QUE la
+   * première : modifier un montant laissait la caisse sur l'ancien chiffre,
+   * supprimer une dépense laissait la sortie derrière elle, et une dépense
+   * antidatée partait en caisse à la date de la SAISIE. Les trois sont réglés
+   * ici, en un seul endroit, parce que les deux lignes partagent désormais un
+   * identifiant dérivé (`expenseCashId`) au lieu d'un rapprochement par date.
+   *
+   * UNE DÉPENSE À ZÉRO N'EST PAS UN MOUVEMENT : on la note le jour où elle
+   * arrive et on la chiffre quand la facture suit. Aucune ligne de caisse
+   * n'est écrite tant que le montant est nul — et elle apparaît d'elle-même
+   * dès qu'il est renseigné.
+   */
+  saveExpense: (input: {
+    id?: string;
+    name: string;
+    categoryId?: string;
+    amount: number;
+    date: string;
+  }) => Promise<{ ok: boolean; id?: string }>;
+  /** Supprime une dépense ET la sortie de caisse qu'elle avait écrite. */
+  deleteExpense: (id: string) => Promise<{ ok: boolean }>;
+  /** Renomme une catégorie de dépense. Deux catégories du même nom ne se
+   *  distinguent plus dans un total : le doublon est refusé. */
+  renameExpenseCategory: (
+    id: string,
+    name: string,
+  ) => Promise<{ ok: boolean; reason?: "empty" | "duplicate" | "missing" }>;
+  /**
+   * SUPPRIME UNE CATÉGORIE DE DÉPENSE.
+   *
+   * `reclassify` dit ce que deviennent ses dépenses : `"unclassify"` les rend
+   * « non classées », un identifiant les déplace vers une autre catégorie.
+   * Sans l'un ou l'autre, une catégorie encore portée par des dépenses n'est
+   * pas supprimée — et c'est dit, plutôt que de laisser derrière soi des
+   * dépenses qui pointent une ligne disparue, que la réplication réécrirait
+   * ensuite sur une clé étrangère morte.
+   */
+  deleteExpenseCategory: (
+    id: string,
+    reclassify?: "unclassify" | (string & {}),
+  ) => Promise<{ ok: boolean; moved?: number; reason?: "in_use" | "missing" }>;
 
   // -------------------------------------------------------------------------
   //  L'ÉCURIE
@@ -5411,8 +5474,183 @@ export const useData = create<DataStore>((set, get) => ({
       }
     }
 
+    /**
+     * UNE DÉPENSE DU CLUB S'EFFACE DES DEUX CÔTÉS, ELLE AUSSI.
+     *
+     * La sortie de caisse et la ligne du registre des dépenses sont la même
+     * dépense. N'effacer que la première laissait le registre — et les
+     * rapports qui le lisent — réclamer une dépense dont la caisse ne savait
+     * plus rien : deux totaux qui ne pouvaient plus tomber d'accord.
+     */
+    if (row.type === "expense") {
+      const exp = expenseForCashRow(row, db.expenses);
+      if (exp) {
+        return get().deleteExpense(exp.id);
+      }
+    }
+
     get().deleteFrom("cash", id);
     return { ok: true };
+  },
+
+  // ===========================================================================
+  //  LES DÉPENSES DU CLUB — la dépense et sa sortie de caisse, ensemble
+  // ===========================================================================
+
+  saveExpense: async (input) => {
+    const name = input.name.trim();
+    if (!name) return { ok: false };
+
+    const db = get();
+    const id = input.id ?? uid("exp");
+    const existing = input.id ? db.expenses.find((e) => e.id === input.id) : undefined;
+    if (input.id && !existing) return { ok: false };
+
+    const amount = positiveMoney(input.amount);
+    const date = (input.date || todayIso()).slice(0, 10);
+    // La colonne est une clé étrangère : « aucune catégorie » s'écrit ABSENT,
+    // jamais "" — et jamais une catégorie qui n'existe plus.
+    const categoryId =
+      input.categoryId && db.categories.some((c) => c.id === input.categoryId)
+        ? input.categoryId
+        : undefined;
+
+    const row: Expense = {
+      ...authorStamp(),
+      ...(existing ?? {}),
+      id,
+      name,
+      amount,
+      date,
+      ...(categoryId ? { categoryId } : {}),
+    };
+    // `...existing` aurait conservé l'ancienne catégorie quand on la retire :
+    // la retirer doit la retirer.
+    if (!categoryId) delete row.categoryId;
+
+    /**
+     * LA SORTIE DE CAISSE, RÉÉCRITE PLUTÔT QUE REJOUÉE.
+     *
+     * Elle garde son identifiant dérivé, donc corriger une dépense AJUSTE le
+     * mouvement existant au lieu d'en ajouter un second — c'est ce qui faisait
+     * doubler la dépense dans la caisse. Elle garde aussi sa caisse d'origine
+     * et sa rubrique : la corriger ne doit pas la rapatrier sur la générale.
+     */
+    const cashId = expenseCashId(id);
+    const previous = db.cash.find((c) => c.id === cashId);
+    const categoryName = categoryId
+      ? db.categories.find((c) => c.id === categoryId)?.name
+      : undefined;
+    const cashRow: CashTransaction | null =
+      amount > 0
+        ? {
+            ...authorStamp(),
+            ...(previous ?? {}),
+            id: cashId,
+            type: "expense",
+            amount: -amount,
+            // La date de la DÉPENSE, pas celle de la saisie : une facture de
+            // mars réglée en mars doit peser sur mars, dans la caisse comme
+            // dans le registre.
+            date: isoOn(date, previous?.date),
+            description: expenseCashDescription(name, categoryName),
+            caisse: previous?.caisse ?? "general",
+          }
+        : null;
+
+    set((state) => ({
+      expenses: existing
+        ? state.expenses.map((e) => (e.id === id ? row : e))
+        : [...state.expenses, row],
+      cash: cashRow
+        ? previous
+          ? state.cash.map((c) => (c.id === cashId ? cashRow : c))
+          : [...state.cash, cashRow]
+        : // Un montant ramené à zéro reprend la sortie : la caisse ne doit pas
+          // garder une dépense qui n'en est plus une.
+          state.cash.filter((c) => c.id !== cashId),
+    }));
+
+    return { ok: true, id };
+  },
+
+  deleteExpense: async (id) => {
+    const db = get();
+    const row = db.expenses.find((e) => e.id === id);
+    if (!row) return { ok: false };
+    // La ligne de caisse appariée part avec elle — par son identifiant dérivé,
+    // et à défaut par le rapprochement de l'ancienne écriture.
+    const paired = cashRowForExpense(row, db.cash);
+    set((state) => ({
+      expenses: state.expenses.filter((e) => e.id !== id),
+      cash: paired ? state.cash.filter((c) => c.id !== paired.id) : state.cash,
+    }));
+    return { ok: true };
+  },
+
+  renameExpenseCategory: async (id, name) => {
+    const label = name.trim();
+    if (!label) return { ok: false, reason: "empty" };
+    const db = get();
+    if (!db.categories.some((c) => c.id === id)) return { ok: false, reason: "missing" };
+    const clash = db.categories.find(
+      (c) => c.id !== id && c.name.trim().toLowerCase() === label.toLowerCase(),
+    );
+    if (clash) return { ok: false, reason: "duplicate" };
+
+    set((state) => ({
+      categories: state.categories.map((c) => (c.id === id ? { ...c, name: label } : c)),
+      // Le libellé de la ligne de caisse nomme la catégorie : la renommer doit
+      // la renommer LÀ AUSSI, sinon la caisse garde l'ancien mot pour toujours.
+      cash: state.cash.map((tx) => {
+        if (tx.type !== "expense") return tx;
+        const exp = state.expenses.find((e) => expenseCashId(e.id) === tx.id);
+        if (!exp || exp.categoryId !== id) return tx;
+        return { ...tx, description: expenseCashDescription(exp.name, label) };
+      }),
+    }));
+    return { ok: true };
+  },
+
+  deleteExpenseCategory: async (id, reclassify) => {
+    const db = get();
+    if (!db.categories.some((c) => c.id === id)) return { ok: false, reason: "missing" };
+    const held = db.expenses.filter((e) => e.categoryId === id);
+
+    if (held.length > 0 && !reclassify) return { ok: false, reason: "in_use" };
+
+    const target =
+      reclassify && reclassify !== "unclassify" && db.categories.some((c) => c.id === reclassify)
+        ? reclassify
+        : undefined;
+    const targetName = target ? db.categories.find((c) => c.id === target)?.name : undefined;
+    const moving = new Set(held.map((e) => e.id));
+
+    set((state) => ({
+      categories: state.categories.filter((c) => c.id !== id),
+      /**
+       * AUCUNE DÉPENSE NE DOIT RESTER À POINTER LA CATÉGORIE DISPARUE.
+       *
+       * En base, `on delete set null` s'en chargeait — mais le magasin, lui,
+       * gardait la clé morte, et la réplication suivante la réécrivait sur une
+       * catégorie qui n'existe plus : toute la ligne était refusée.
+       */
+      expenses: state.expenses.map((e) => {
+        if (!moving.has(e.id)) return e;
+        const next = { ...e };
+        if (target) next.categoryId = target;
+        else delete next.categoryId;
+        return next;
+      }),
+      cash: state.cash.map((tx) => {
+        if (tx.type !== "expense") return tx;
+        const exp = state.expenses.find((e) => expenseCashId(e.id) === tx.id);
+        if (!exp || !moving.has(exp.id)) return tx;
+        return { ...tx, description: expenseCashDescription(exp.name, targetName) };
+      }),
+    }));
+
+    return { ok: true, moved: held.length };
   },
 
   cashMove: (type, amount, description, date, categoryId, caisse) => {
