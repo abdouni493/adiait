@@ -532,6 +532,22 @@ interface DataActions {
      * elle précède sa date d'inscription.
      */
     retro?: boolean;
+    /**
+     * UN INVITÉ — il est venu UNE FOIS sur un groupe qui n'est pas le sien.
+     *
+     * Le pointage d'un chevalier est normalement refusé hors de SON groupe
+     * (`scan.wrongGroup`) : c'est ce qui empêche un badge de pointer n'importe
+     * où. Un invité est l'exception demandée au comptoir — la réception le
+     * CHERCHE, le choisit, et sa séance est écrite sur ce groupe-là sans
+     * l'inscrire : ni emploi du temps ajouté à sa fiche, ni place sur la
+     * feuille des séances suivantes.
+     *
+     * Pour le reste, la séance est CELLE DE TOUT LE MONDE : elle lui ouvre son
+     * registre sur ce groupe (le solde que le guichet encaisse ensuite sur sa
+     * ligne), elle se débite au prix qui est le sien, et elle doit sa part à
+     * l'entraîneur qui l'a reçu.
+     */
+    guest?: boolean;
   }) => Promise<PresenceResult>;
   /**
    * Recharges the SOLDE of one emploi du temps. The money is booked on ONE of
@@ -560,6 +576,19 @@ interface DataActions {
      * de la saisie. Absent = maintenant, le comportement de toujours.
      */
     date?: string;
+    /**
+     * ENCAISSER SANS INSCRIRE — le cas de l'INVITÉ d'une séance.
+     *
+     * Payer un emploi du temps y inscrit normalement le chevalier : c'est la
+     * règle, et c'est ce qui fait qu'une avance versée au guichet ouvre la
+     * place. Un invité, lui, est venu UNE FOIS sur un groupe qui n'est pas le
+     * sien : régler cette séance ne doit pas l'y inscrire, sinon il
+     * réapparaîtrait sur la feuille de la semaine suivante.
+     *
+     * Le registre et le versement sont écrits comme pour tout le monde ; seule
+     * la fiche du chevalier n'est pas touchée. Sans effet s'il est déjà inscrit.
+     */
+    withoutSubscribing?: boolean;
   }) => Promise<{ ok: boolean; paymentId?: string; balance?: number; monthCode?: string }>;
   /**
    * UN FRAIS PORTÉ AU COMPTE D'UN CHEVALIER — la dette qui n'est pas de la
@@ -2141,7 +2170,15 @@ export const useData = create<DataStore>((set, get) => ({
    *  - `cancelled` -> the séance did not happen: nothing burnt, nothing taken,
    *  - `null` -> the click was a mistake: the row goes and the money comes back.
    */
-  setPresence: async ({ studentId, sessionId, date, slot = 0, status, retro = false }) => {
+  setPresence: async ({
+    studentId,
+    sessionId,
+    date,
+    slot = 0,
+    status,
+    retro = false,
+    guest = false,
+  }) => {
     const db = get();
     const student = db.students.find((s) => s.id === studentId);
     if (!student) return { ok: false, messageKey: "scan.notFound" };
@@ -2158,7 +2195,12 @@ export const useData = create<DataStore>((set, get) => ({
     let enrollment = sub
       ? db.enrollments.find((e) => e.studentId === studentId && e.subscriptionId === sub.id)
       : undefined;
-    if (!enrollment && sub && student.subscriptionIds.includes(sub.id)) {
+    // UN INVITÉ N'A PAS DE REGISTRE SUR CE GROUPE — sa séance lui en ouvre un,
+    // exactement comme au premier pointage d'un inscrit qui n'a jamais payé :
+    // c'est lui qui porte le prix de la séance, et c'est sur lui que le guichet
+    // encaisse. Son emploi du temps, lui, n'est pas touché : il n'est pas
+    // inscrit, et la feuille de la séance suivante repart sans lui.
+    if (!enrollment && sub && (guest || student.subscriptionIds.includes(sub.id))) {
       enrollment = {
         id: uid("enr"),
         studentId,
@@ -2242,9 +2284,10 @@ export const useData = create<DataStore>((set, get) => ({
       };
     }
 
-    // A student may only be marked on HIS own group (séances libres excepted).
+    // A student may only be marked on HIS own group (séances libres excepted,
+    // et un INVITÉ que la réception a cherché puis choisi elle-même).
     const ownGroup = !!sub && student.subscriptionIds.includes(sub.id);
-    if (!ownGroup && !session.isOpen) {
+    if (!ownGroup && !session.isOpen && !guest) {
       return { ok: false, messageKey: "scan.wrongGroup", moduleName };
     }
 
@@ -2378,7 +2421,16 @@ export const useData = create<DataStore>((set, get) => ({
    * that emploi's own months — by default the month the student is walking
    * through right now on it.
    */
-  addSold: async ({ studentId, subscriptionId, amount, monthCode, description, source, date }) => {
+  addSold: async ({
+    studentId,
+    subscriptionId,
+    amount,
+    monthCode,
+    description,
+    source,
+    date,
+    withoutSubscribing = false,
+  }) => {
     const db = get();
     const student = db.students.find((s) => s.id === studentId);
     const sub = db.subscriptions.find((s) => s.id === subscriptionId);
@@ -2487,12 +2539,20 @@ export const useData = create<DataStore>((set, get) => ({
               : []),
           ];
 
+    /**
+     * L'INVITÉ RESTE NON INSCRIT. Son registre porte le versement, sa fiche
+     * n'est pas touchée : la feuille de la séance suivante repart sans lui.
+     */
+    const keepOut = withoutSubscribing && !student.subscriptionIds.includes(subscriptionId);
+
     set((state) => ({
       enrollments: existing
         ? state.enrollments.map((e) => (e.id === enrollmentId ? enrollment : e))
         : [...state.enrollments, enrollment],
       payments: [...state.payments, payment],
-      students: state.students.map((st) =>
+      students: keepOut
+        ? state.students
+        : state.students.map((st) =>
         st.id === studentId
           ? {
               ...st,
@@ -2509,7 +2569,7 @@ export const useData = create<DataStore>((set, get) => ({
               },
             }
           : st,
-      ),
+          ),
       cash: cashRows.length > 0 ? [...state.cash, ...cashRows] : state.cash,
     }));
 

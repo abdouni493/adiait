@@ -65,6 +65,7 @@ import {
   UserMinus,
   UserPlus,
   UserRoundPlus,
+  UserRoundSearch,
   Users,
   Wallet,
   X,
@@ -214,6 +215,11 @@ export function PresenceSheet({
   const [leaving, setLeaving] = useState<Student | null>(null);
   /** inscrire un chevalier DÉJÀ dans la base sur cet emploi du temps */
   const [addOpen, setAddOpen] = useState(false);
+  /**
+   * INVITER UN CHEVALIER À CETTE SÉANCE — il est cherché puis choisi, sa
+   * présence est écrite sur ce groupe, et il n'y est pas inscrit pour autant.
+   */
+  const [inviteOpen, setInviteOpen] = useState(false);
   /** pointer tout le monde d'un coup — présents, ou séance annulée pour tous */
   const [bulkStatus, setBulkStatus] = useState<"present" | "cancelled" | null>(null);
   /** l'historique des paiements d'un chevalier sur cet emploi — modifiable */
@@ -326,6 +332,92 @@ export function PresenceSheet({
     [db.emploiCartes, db.attendance, session.id],
   );
   const runningCarte = cartes.find((c) => !c.complete);
+
+  /** La carte du groupe que la feuille affiche — celle dont on lit les séances. */
+  const shownCarte = cartes.find((v) => v.carte.code === monthCode);
+
+  /**
+   * =========================================================================
+   *  LES INVITÉS — UNE SÉANCE SUR UN GROUPE QUI N'EST PAS LE LEUR
+   * =========================================================================
+   *
+   * Un chevalier passe un soir sur un autre créneau : son groupe ne s'entraîne
+   * pas, il rattrape, il essaie, ou l'entraîneur l'a appelé. La réception le
+   * CHERCHE dans la base, le choisit, et sa présence est écrite ICI — sans
+   * l'inscrire sur cet emploi du temps. Rien n'est ajouté à sa fiche, et la
+   * feuille de la séance suivante repart sans lui.
+   *
+   * Il n'y a donc RIEN À STOCKER pour les reconnaître : un invité est un
+   * chevalier qui a un pointage sur cet emploi du temps sans y être inscrit.
+   * Un ancien inscrit qui l'a QUITTÉ n'en est pas un — sa sortie est datée
+   * (`unsubscribedAt`), et il reste sur ses anciennes feuilles, pas sur
+   * celle-ci.
+   *
+   * Sa ligne est celle de tout le monde : les séances de la carte, son solde
+   * sur ce groupe, ses dettes, ses frais, le pointage du jour, l'historique —
+   * et, à la place de « Désinscrire », de quoi l'INSCRIRE pour de bon si la
+   * visite se transforme en inscription.
+   */
+  const invited = useMemo(() => {
+    if (!sub) return [] as { student: Student; records: AttendanceRecord[] }[];
+    // Les séances que la carte affichée porte : un invité pointé hors de cette
+    // fenêtre appartient à une autre carte, et c'est là qu'on le lit.
+    const windowKeys = shownCarte
+      ? new Set(shownCarte.seances.map((x) => `${x.date}#${x.slot}`))
+      : null;
+    const byStudent = new Map<string, AttendanceRecord[]>();
+    for (const a of db.attendance) {
+      if (a.sessionId !== session.id) continue;
+      byStudent.set(a.studentId, [...(byStudent.get(a.studentId) ?? []), a]);
+    }
+    const out: { student: Student; records: AttendanceRecord[] }[] = [];
+    for (const [studentId, records] of byStudent) {
+      const st = db.students.find((x) => x.id === studentId);
+      if (!st) continue;
+      if (st.subscriptionIds.includes(sub.id)) continue;
+      if (st.subscriptionDates?.[sub.id]?.unsubscribedAt) continue;
+      // Sans carte ouverte sur cet emploi du temps, il n'y a pas de fenêtre à
+      // lire : on s'en tient alors aux invités de LA séance affichée — une
+      // visite ne vaut que pour sa séance, et la suivante repart sans eux.
+      const mine = records.filter((a) => {
+        const day = dayKeyOf(a.timestamp);
+        if (day === date) return true;
+        return windowKeys ? windowKeys.has(`${day}#${a.slot ?? 0}`) : false;
+      });
+      if (mine.length === 0) continue;
+      out.push({
+        student: st,
+        records: mine.sort((x, y) => x.timestamp.localeCompare(y.timestamp)),
+      });
+    }
+    return out.sort((a, b) =>
+      `${a.student.lastName} ${a.student.firstName}`.localeCompare(
+        `${b.student.lastName} ${b.student.firstName}`,
+      ),
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [db.attendance, db.students, shownCarte, monthCode, date, session.id, sub?.id]);
+
+  const shownInvited = invited.filter((g) => studentMatches(db, g.student, search));
+
+  /**
+   * OÙ TOMBENT LES SÉANCES D'UN INVITÉ dans la grille de la carte.
+   *
+   * Un inscrit compte SES séances depuis son arrivée ; un invité, lui, occupe
+   * les séances DU GROUPE : sa case est celle de la séance du groupe qu'il est
+   * venu partager, à sa date et à son rang. Sans carte ouverte sur cet emploi
+   * du temps, la ligne retombe sur le calcul ordinaire.
+   */
+  const invitedCells = (records: AttendanceRecord[]) => {
+    if (!shownCarte) return undefined;
+    return Array.from({ length: slotCount }, (_, i) => {
+      const seance = shownCarte.seances[i];
+      if (!seance) return undefined;
+      return records.find(
+        (a) => dayKeyOf(a.timestamp) === seance.date && (a.slot ?? 0) === seance.slot,
+      );
+    });
+  };
 
   const alerts = useMemo(() => {
     const rows = roster
@@ -521,6 +613,47 @@ export function PresenceSheet({
     });
   };
 
+  // ---- INVITER UN CHEVALIER SUR CETTE SÉANCE ------------------------------
+  /**
+   * Il n'est pas de ce groupe et il ne le devient pas : sa présence est écrite
+   * sur LA séance affichée, et sa ligne apparaît aussitôt parmi les invités,
+   * avec exactement les mêmes boutons que les autres. La séance se facture
+   * comme pour n'importe quel chevalier — son solde sur ce groupe porte le prix
+   * de la séance, et le guichet l'encaisse sur sa ligne.
+   */
+  const invite = async (student: Student, status: AttendanceStatus = "present") => {
+    if (!canMark) return refuse("pointer les présences");
+    setBusyId(student.id);
+    const res = await setPresence({
+      studentId: student.id,
+      sessionId: session.id,
+      date,
+      slot: activeSlot,
+      status,
+      guest: true,
+    });
+    setBusyId(null);
+    if (!res.ok) {
+      addToast({
+        type: "danger",
+        title: "Invitation refusée",
+        message: "Ce chevalier n'a pas pu être pointé sur cette séance.",
+        studentName: studentName(student),
+      });
+      return;
+    }
+    setInviteOpen(false);
+    addToast({
+      type: "success",
+      title: `Invité — ${STATUS_STYLE[status].label.toLowerCase()} enregistré`,
+      message:
+        `${title} · séance du ${formatDateFr(date)}` +
+        (res.charged ? ` — ${formatDA(res.charged)} portés sur son solde de ce groupe` : "") +
+        ". Il n'est pas inscrit sur cet emploi du temps : la séance suivante repart sans lui.",
+      studentName: studentName(student),
+    });
+  };
+
   // ---- marking the WHOLE list at once ------------------------------------
   /**
    * « Tout présent » et « Séance annulée pour tous » écrivent la même chose sur
@@ -570,6 +703,8 @@ export function PresenceSheet({
       monthCode: pay.monthCode,
       description: pay.description,
       date: pay.date,
+      // L'invité paie sa séance sans être inscrit sur ce groupe.
+      withoutSubscribing: pay.guest,
     });
     setBusyId(null);
     if (!res.ok) {
@@ -707,7 +842,38 @@ export function PresenceSheet({
               .filter((r) => r.subscriptionId !== sub.id)
               .reduce((s, r) => s + r.debt, 0),
           };
-        }),
+        }).concat(
+          /* LES INVITÉS SONT SUR LA FEUILLE IMPRIMÉE, EUX AUSSI : l'entraîneur
+             part avec la liste de ceux qu'il a devant lui, et un invité est
+             devant lui. Sa ligne le dit, pour qu'on ne le cherche pas dans les
+             inscrits. */
+          shownInvited.map((g) => {
+            // Ses cases sont celles des séances DU GROUPE qu'il est venu
+            // partager ; sans carte ouverte, le calcul ordinaire fait l'affaire.
+            const cells = invitedCells(g.records);
+            const own = cells ? null : cycleSlots(db, g.student.id, sub.id, monthCode);
+            const lead = cells ? 0 : cycleLead(db, g.student.id, sub.id, monthCode);
+            const caseLabel = studentCaseLabel(g.student);
+            return {
+              number: registrationNumberOf(db, g.student),
+              name: studentName(g.student),
+              phone: g.student.phone,
+              slots: Array.from({ length: slotCount }, (_, i) =>
+                cells
+                  ? (cells[i]?.status ?? null)
+                  : i < lead
+                    ? null
+                    : (own?.[i - lead]?.status ?? null),
+              ),
+              sold: soldFor(db, g.student.id, sub.id),
+              caseLabel: caseLabel ? `Invité · ${caseLabel}` : "Invité",
+              previousDebt: 0,
+              otherDebt: studentSoldDebtRows(db, g.student.id)
+                .filter((r) => r.subscriptionId !== sub.id)
+                .reduce((s, r) => s + r.debt, 0),
+            };
+          }),
+        ),
       }),
     );
   };
@@ -779,6 +945,18 @@ export function PresenceSheet({
           {/* Déjà dans la base : on l'ajoute au groupe sans ressaisir sa fiche. */}
           <Button size="sm" variant="outline" onClick={() => setAddOpen(true)} className="gap-1.5">
             <UserRoundPlus className="h-3.5 w-3.5" /> Chevalier existant
+          </Button>
+          {/* IL EST DE LA MAISON, MAIS PAS DE CE GROUPE : on le cherche, on le
+              choisit, et sa présence est écrite sur CETTE séance — sans
+              l'inscrire sur cet emploi du temps. */}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setInviteOpen(true)}
+            className="gap-1.5"
+            title="Inviter un chevalier déjà dans la base à CETTE séance — pointé ici, sans inscription sur ce groupe"
+          >
+            <UserRoundSearch className="h-3.5 w-3.5 text-accent-ink" /> Inviter un chevalier
           </Button>
           {/* IL EST VENU UNE FOIS. On ne lui crée pas de fiche, on ne l'inscrit
               pas : il paie sa séance et il figure sur CETTE feuille-là. */}
@@ -897,6 +1075,15 @@ export function PresenceSheet({
         )}
 
         <Badge tone="neutral">{shown.length} chevalier(s)</Badge>
+        {shownInvited.length > 0 && (
+          <Badge
+            tone="primary"
+            className="gap-1"
+            title="Pointés sur ce groupe sans y être inscrits — ils sont en bas de la liste"
+          >
+            <UserRoundSearch className="h-3 w-3" /> {shownInvited.length} invité(s)
+          </Badge>
+        )}
         {notYetHere > 0 && (
           <Badge tone="warning" title="Inscrits après cette carte-là — ils apparaissent sur le leur">
             {notYetHere} pas encore inscrit(s) en {carteShort(monthCode)}
@@ -1065,7 +1252,7 @@ export function PresenceSheet({
             </tr>
           </thead>
           <tbody>
-            {shown.length === 0 ? (
+            {shown.length === 0 && shownInvited.length === 0 ? (
               <tr>
                 <td colSpan={slotCount + 9} className="px-3 py-10 text-center text-xs italic text-muted">
                   {roster.length === 0
@@ -1108,6 +1295,55 @@ export function PresenceSheet({
                 />
               ))
             )}
+
+            {/* ---- LES INVITÉS DE CETTE CARTE ----------------------------
+                Mêmes colonnes, mêmes boutons, même argent : la seule
+                différence est qu'ils ne sont pas inscrits sur ce groupe — la
+                dernière colonne propose donc de les y INSCRIRE au lieu de les
+                en sortir. */}
+            {shownInvited.length > 0 && (
+              <tr className="border-t-2 border-accent/40 bg-accent-wash/30">
+                <td
+                  colSpan={slotCount + 9}
+                  className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-accent-ink"
+                >
+                  <span className="flex items-center gap-1.5">
+                    <UserRoundSearch className="h-3.5 w-3.5" /> Invités sur{" "}
+                    {monthCodeLabel(monthCode)} ({shownInvited.length}) — pointés sur ce groupe
+                    sans y être inscrits
+                  </span>
+                </td>
+              </tr>
+            )}
+            {shownInvited.map((g) => (
+              <StudentRow
+                key={`guest-${g.student.id}`}
+                student={g.student}
+                session={session}
+                subscriptionId={sub.id}
+                monthCode={monthCode}
+                monthIndex={monthIndex}
+                slotCount={slotCount}
+                daySlot={activeSlot}
+                date={date}
+                busy={busyId === g.student.id}
+                guest
+                guestRecords={g.records}
+                guestCells={invitedCells(g.records)}
+                onJoin={() => addExisting(g.student)}
+                onWrite={write}
+                onPay={canCollect ? setPay : undefined}
+                onDrill={(kind) => setDrill({ student: g.student, kind })}
+                onLeave={() => setLeaving(g.student)}
+                onHistory={() => setHistory(g.student)}
+                onRemove={(record) => setRemoving({ student: g.student, record })}
+                onChildPay={() => setChildPay(g.student)}
+                onCharges={(tab) => setCharges({ student: g.student, tab })}
+                onNewCharge={() => setChargeForm(g.student)}
+                onPast={canMark ? () => setPastFor(g.student) : undefined}
+                onRegularize={canMark ? () => setRegularizeFor(g.student) : undefined}
+              />
+            ))}
           </tbody>
         </table>
       </div>
@@ -1454,6 +1690,21 @@ export function PresenceSheet({
           busyId={busyId}
           onAdd={addExisting}
           onClose={() => setAddOpen(false)}
+        />
+      )}
+
+      {/* ---- inviter un chevalier à CETTE séance, sans l'inscrire ----------- */}
+      {inviteOpen && (
+        <InviteStudentModal
+          subscriptionId={sub.id}
+          title={title}
+          date={date}
+          timeLabel={`${slotTimes.startTime}–${slotTimes.endTime}`}
+          monthLabel={monthCodeLabel(monthCode)}
+          unitPrice={unitPrice}
+          busyId={busyId}
+          onInvite={invite}
+          onClose={() => setInviteOpen(false)}
         />
       )}
 
@@ -2122,6 +2373,138 @@ function AddExistingStudentModal({
 }
 
 /**
+ * =============================================================================
+ *  INVITER UN CHEVALIER À UNE SÉANCE — sans l'inscrire sur le groupe
+ * =============================================================================
+ *
+ * La réception le cherche par son nom, son numéro d'inscription ou son
+ * téléphone, et choisit s'il est PRÉSENT ou ABSENT sur la séance affichée. Rien
+ * n'est ajouté à sa fiche : il n'est pas inscrit sur cet emploi du temps, et la
+ * feuille de la séance suivante repart sans lui.
+ *
+ * La séance, elle, est celle de tout le monde : elle se facture à son prix, sur
+ * un solde ouvert pour lui sur ce groupe, et l'entraîneur qui l'a reçu touche
+ * sa part. Sa ligne apparaît aussitôt sur la feuille, avec les mêmes boutons
+ * que les autres — encaisser, frais, historique, séances passées, retrait du
+ * pointage — et de quoi l'INSCRIRE pour de bon si la visite se confirme.
+ */
+function InviteStudentModal({
+  subscriptionId,
+  title,
+  date,
+  timeLabel,
+  monthLabel,
+  unitPrice,
+  busyId,
+  onInvite,
+  onClose,
+}: {
+  subscriptionId: string;
+  title: string;
+  date: string;
+  timeLabel: string;
+  monthLabel: string;
+  unitPrice: number;
+  busyId: string | null;
+  onInvite: (student: Student, status: AttendanceStatus) => void;
+  onClose: () => void;
+}) {
+  const db = useData();
+  const [query, setQuery] = useState("");
+
+  const candidates = useMemo(() => {
+    const q = query.trim();
+    return db.students
+      .filter((st) => !st.subscriptionIds.includes(subscriptionId))
+      .filter((st) => (q ? studentMatches(db, st, q) : true))
+      .sort((a, b) => `${a.lastName} ${a.firstName}`.localeCompare(`${b.lastName} ${b.firstName}`))
+      .slice(0, 60);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [db.students, subscriptionId, query]);
+
+  return (
+    <Modal open onClose={onClose} title="Inviter un chevalier à cette séance">
+      <div className="space-y-3">
+        <div className="rounded-xl border border-accent/35 bg-accent-wash/30 p-3 text-[11px] leading-relaxed text-muted">
+          <strong className="block text-sm text-ink">{title}</strong>
+          Séance du <strong className="text-ink">{formatDateFr(date)}</strong> · {timeLabel} ·{" "}
+          {monthLabel}
+          <span className="mt-1.5 block">
+            Il sera pointé sur CETTE séance <strong className="text-ink">sans être inscrit</strong>{" "}
+            sur ce groupe : rien n&apos;est ajouté à sa fiche et la séance suivante repart sans lui.
+            Sa ligne s&apos;ouvre aussitôt sur la feuille, avec tous les boutons des autres
+            chevaliers — la séance se facture normalement{" "}
+            {unitPrice > 0 ? <>({formatDA(unitPrice)}) </> : null}sur son solde de ce groupe, et
+            s&apos;encaisse sur sa ligne.
+          </span>
+        </div>
+        <div className="relative">
+          <Search className="pointer-events-none absolute start-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted" />
+          <Input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Nom, n° d'inscription (00001) ou téléphone…"
+            className="ps-9"
+          />
+        </div>
+        <div className="max-h-[45vh] space-y-1.5 overflow-y-auto pe-1">
+          {candidates.length === 0 ? (
+            <p className="py-8 text-center text-xs italic text-muted">
+              {query.trim()
+                ? "Aucun chevalier ne correspond — il est peut-être déjà inscrit sur ce groupe."
+                : "Aucun chevalier à inviter."}
+            </p>
+          ) : (
+            candidates.map((st) => (
+              <div
+                key={st.id}
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface p-2.5"
+              >
+                <div className="min-w-0">
+                  <strong className="block text-xs text-ink">{studentName(st)}</strong>
+                  <span className="text-[10px] text-muted">
+                    N° {registrationNumberOf(db, st)}
+                    {st.phone ? ` · ${st.phone}` : ""} · {st.subscriptionIds.length} emploi(s) du
+                    temps
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    disabled={busyId === st.id}
+                    onClick={() => onInvite(st, "present")}
+                    className="gap-1.5"
+                    title="Le marquer PRÉSENT sur cette séance, sans l'inscrire au groupe"
+                  >
+                    <Check className="h-3.5 w-3.5" /> Présent
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busyId === st.id}
+                    onClick={() => onInvite(st, "absent")}
+                    className="gap-1.5"
+                    title="Il était attendu sur cette séance et n'est pas venu"
+                  >
+                    <X className="h-3.5 w-3.5 text-danger" /> Absent
+                  </Button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+        <div className="flex justify-end border-t border-line pt-3">
+          <Button variant="outline" onClick={onClose}>
+            Fermer
+          </Button>
+        </div>
+      </div>
+    </Modal>
+  );
+}
+
+/**
  * Le raccourci du matin, dans ses deux sens :
  *
  *  - « Tout présent » — la liste s'ouvre cochée sur ceux qui n'ont pas encore
@@ -2485,6 +2868,12 @@ interface PayTarget {
    * de la saisie. Absent = aujourd'hui.
    */
   date?: string;
+  /**
+   * UN INVITÉ : il règle la séance qu'il est venu partager, et l'encaissement
+   * ne l'inscrit PAS sur ce groupe — sinon il reviendrait sur la feuille de la
+   * semaine suivante.
+   */
+  guest?: boolean;
 }
 
 /** "Imprimer le reçu ?" — vit désormais dans `components/ui/PrintAsk`, et se
@@ -2502,6 +2891,10 @@ function StudentRow({
   date,
   daySlot,
   busy,
+  guest = false,
+  guestRecords,
+  guestCells,
+  onJoin,
   onWrite,
   onPay,
   onDrill,
@@ -2526,6 +2919,22 @@ function StudentRow({
    *  la CARTE. */
   daySlot: number;
   busy: boolean;
+  /**
+   * UN INVITÉ : il a été pointé sur ce groupe sans y être inscrit. Sa ligne est
+   * celle de tout le monde, à deux détails près — elle le DIT, et la dernière
+   * colonne propose de l'inscrire au lieu de l'en sortir.
+   */
+  guest?: boolean;
+  /** ses pointages sur cet emploi du temps, pour la carte affichée */
+  guestRecords?: AttendanceRecord[];
+  /**
+   * Ses cases dans la grille : un invité occupe les séances DU GROUPE (date et
+   * rang), là où un inscrit compte les siennes depuis son arrivée. Absent =
+   * le calcul ordinaire.
+   */
+  guestCells?: (AttendanceRecord | undefined)[];
+  /** l'inscrire pour de bon sur ce groupe — la visite s'est transformée */
+  onJoin?: () => void;
   onWrite: (student: Student, status: AttendanceStatus | null) => void;
   /** absent = ce compte n'encaisse pas : le bouton ne s'affiche pas */
   onPay?: (t: PayTarget) => void;
@@ -2584,6 +2993,23 @@ function StudentRow({
       </td>
       <td className="px-2 py-2">
         <strong className="block text-ink">{studentName(student)}</strong>
+        {guest && (
+          <Badge
+            tone="primary"
+            className="mt-0.5 gap-1 text-[9px]"
+            title={
+              `Invité sur cette séance — il n'est pas inscrit sur ce groupe.` +
+              (guestRecords && guestRecords.length > 0
+                ? ` Séance(s) : ${guestRecords
+                    .map((a) => formatDateFr(dayKeyOf(a.timestamp)))
+                    .join(", ")}`
+                : "")
+            }
+          >
+            <UserRoundSearch className="h-2.5 w-2.5" /> Invité
+            {guestRecords && guestRecords.length > 1 ? ` · ${guestRecords.length} séances` : ""}
+          </Badge>
+        )}
         {caseLabel && (
           <Badge tone={studentCaseTone(student)} className="mt-0.5 text-[9px]">
             {caseLabel}
@@ -2612,9 +3038,15 @@ function StudentRow({
 
       {Array.from({ length: slotCount }, (_, i) => {
         // Before his arrival the séance simply is not his: the box stays empty
-        // instead of reading like a pointage still to do.
-        const before = i < lead;
-        const rec: AttendanceRecord | undefined = before ? undefined : slots[i - lead];
+        // instead of reading like a pointage still to do. Un invité, lui, n'a
+        // pas d'arrivée sur ce groupe : ses cases sont celles des séances DU
+        // GROUPE qu'il est venu partager.
+        const before = guest ? false : i < lead;
+        const rec: AttendanceRecord | undefined = guest
+          ? guestCells?.[i]
+          : before
+            ? undefined
+            : slots[i - lead];
         // Une case DÉJÀ POINTÉE se clique : c'est là qu'on retire une présence
         // ou une absence saisie par erreur, fût-elle d'un autre jour de la carte,
         // et qu'on récupère ce qu'elle avait pris sur le solde.
@@ -2681,6 +3113,7 @@ function StudentRow({
                   subscriptionId,
                   label,
                   monthCode,
+                  guest,
                   // Ce qui est dû sur TOUT l'emploi : un versement règle d'abord
                   // la carte la plus ancienne, donc proposer la seule dette de
                   // la carte affichée laisserait celle-ci impayée.
@@ -2881,9 +3314,21 @@ function StudentRow({
         )}
       </td>
 
-      {/* off the group — his présences, ses paiements et son solde restent */}
+      {/* off the group — his présences, ses paiements et son solde restent.
+          UN INVITÉ n'y est pas inscrit : on lui propose l'inverse, l'inscrire
+          pour de bon, là où en est le groupe. */}
       <td className="px-2 py-2">
         <div className="flex items-center justify-center">
+          {guest ? (
+            <button
+              disabled={busy || !onJoin}
+              onClick={onJoin}
+              title="Inscrire ce chevalier sur ce groupe — il y entrera là où en est le groupe"
+              className="flex h-7 items-center gap-1 rounded-lg border border-accent/45 bg-accent/10 px-2 text-[10px] font-bold text-accent-ink transition-colors hover:bg-accent hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              <UserRoundPlus className="h-3.5 w-3.5" /> Inscrire
+            </button>
+          ) : (
           <button
             disabled={busy}
             onClick={onLeave}
@@ -2892,6 +3337,7 @@ function StudentRow({
           >
             <UserMinus className="h-3.5 w-3.5" /> Désinscrire
           </button>
+          )}
         </div>
       </td>
     </tr>
