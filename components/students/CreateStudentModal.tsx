@@ -39,7 +39,7 @@ import { useSettings } from "@/lib/store/settings";
 import { useToast } from "@/lib/store/toast";
 import { Button } from "@/components/ui/Button";
 import { Modal } from "@/components/ui/Modal";
-import { Input } from "@/components/ui/SearchInput";
+import { Input, SearchInput } from "@/components/ui/SearchInput";
 import { Badge } from "@/components/ui/Badge";
 import {
   AlertTriangle,
@@ -433,6 +433,10 @@ function StudentFiche({
    */
   const [parentMode, setParentMode] = useState<"none" | "existing" | "new">("none");
   const [parentId, setParentId] = useState(editing?.parentId ?? "");
+  /** LA RECHERCHE DU PARENT — par nom, prénom ou numéro de téléphone.
+   *  Une liste déroulante de cent parents ne se lit pas : on tape trois
+   *  lettres du nom ou les derniers chiffres du téléphone, et on choisit. */
+  const [parentQuery, setParentQuery] = useState("");
   const [pFirstName, setPFirstName] = useState("");
   const [pLastName, setPLastName] = useState("");
   const [pPhone, setPPhone] = useState("");
@@ -444,6 +448,38 @@ function StudentFiche({
   const [editEmail, setEditEmail] = useState(editing?.email ?? "");
   const [editPassword, setEditPassword] = useState("");
   const [editRfid, setEditRfid] = useState(editing?.rfid ?? "");
+
+  /** Le parent retenu, une fois choisi dans la liste. */
+  const selectedParent = useMemo(
+    () => db.parents.find((p) => p.id === parentId) ?? null,
+    [db.parents, parentId],
+  );
+  /**
+   * LES PARENTS QUE LA RECHERCHE RETIENT. Le nom, le prénom, les deux
+   * téléphones et l'email sont fouillés ; les chiffres d'un numéro sont
+   * comparés chiffre à chiffre, si bien que « 0555 12 34 56 » se trouve aussi
+   * en tapant « 0555123456 ». Sans recherche, les premiers parents s'affichent
+   * déjà — la liste ne reste jamais vide devant l'utilisateur.
+   */
+  const parentMatches = useMemo(() => {
+    const q = parentQuery.trim().toLowerCase();
+    const digits = q.replace(/\D/g, "");
+    const list = db.parents.filter((p) => {
+      if (!q) return true;
+      const name = [p.firstName, p.lastName].filter(Boolean).join(" ").toLowerCase();
+      if (name.includes(q) || (p.email || "").toLowerCase().includes(q)) return true;
+      if (!digits) return false;
+      return [p.phone, p.phone2].some((t) => (t || "").replace(/\D/g, "").includes(digits));
+    });
+    return list
+      .slice()
+      .sort((a, b) =>
+        [a.firstName, a.lastName]
+          .join(" ")
+          .localeCompare([b.firstName, b.lastName].join(" "), "fr"),
+      )
+      .slice(0, 50);
+  }, [db.parents, parentQuery]);
 
   const nextNumber = useMemo(() => nextRegistrationNumber(db), [db.students]);
   const shownNumber = editing ? registrationNumberOf(db, editing) : nextNumber;
@@ -2532,25 +2568,89 @@ function StudentFiche({
                     >
                       <div className="pt-1">
                         <label className="mb-1 block text-xs font-semibold text-muted">
-                          Choisir le parent
+                          Chercher le parent — nom ou téléphone
                         </label>
-                        <select
-                          value={parentId}
-                          onChange={(e) => setParentId(e.target.value)}
-                          className="h-10 w-full rounded-xl border border-line bg-surface px-3 text-sm text-ink outline-none"
-                        >
-                          <option value="">— Sélectionner —</option>
-                          {db.parents.map((par) => (
-                            <option key={par.id} value={par.id}>
-                              {[par.firstName, par.lastName].filter(Boolean).join(" ")}
-                              {par.phone ? ` · ${par.phone}` : ""}
-                            </option>
-                          ))}
-                        </select>
-                        {db.parents.length === 0 && (
-                          <p className="mt-1.5 text-[10px] text-muted">
-                            Aucun parent enregistré — choisissez « Nouveau parent ».
-                          </p>
+                        {selectedParent ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/40 bg-accent/10 px-3 py-2">
+                            <span className="min-w-0">
+                              <strong className="block truncate text-sm text-ink">
+                                {[selectedParent.firstName, selectedParent.lastName]
+                                  .filter(Boolean)
+                                  .join(" ") || "Parent"}
+                              </strong>
+                              <span className="block text-[10px] text-muted">
+                                {[selectedParent.phone, selectedParent.phone2, selectedParent.email]
+                                  .filter(Boolean)
+                                  .join(" · ") || "—"}
+                                {selectedParent.childIds.length > 0
+                                  ? ` · ${selectedParent.childIds.length} enfant(s)`
+                                  : ""}
+                              </span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setParentId("");
+                                setParentQuery("");
+                              }}
+                              className="cursor-pointer rounded-lg border border-line bg-surface px-2 py-1 text-[10px] font-bold text-muted transition-colors hover:text-ink"
+                            >
+                              Changer
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <SearchInput
+                              value={parentQuery}
+                              onChange={setParentQuery}
+                              placeholder="Nom, prénom ou numéro de téléphone…"
+                            />
+                            {db.parents.length === 0 ? (
+                              <p className="mt-1.5 text-[10px] text-muted">
+                                Aucun parent enregistré — choisissez « Nouveau parent ».
+                              </p>
+                            ) : (
+                              <div className="mt-1.5 max-h-52 overflow-y-auto rounded-xl border border-line bg-surface">
+                                {parentMatches.length === 0 ? (
+                                  <p className="p-3 text-center text-[10px] italic text-muted">
+                                    Aucun parent ne correspond à «&nbsp;{parentQuery.trim()}&nbsp;»
+                                    — choisissez « Nouveau parent ».
+                                  </p>
+                                ) : (
+                                  parentMatches.map((par) => (
+                                    <button
+                                      key={par.id}
+                                      type="button"
+                                      onClick={() => setParentId(par.id)}
+                                      className="flex w-full cursor-pointer items-center justify-between gap-2 border-b border-line/60 px-3 py-2 text-start transition-colors last:border-0 hover:bg-accent/10"
+                                    >
+                                      <span className="min-w-0">
+                                        <strong className="block truncate text-xs text-ink">
+                                          {[par.firstName, par.lastName]
+                                            .filter(Boolean)
+                                            .join(" ") || "Parent"}
+                                        </strong>
+                                        <span className="block text-[10px] text-muted">
+                                          {[par.phone, par.phone2].filter(Boolean).join(" · ") ||
+                                            par.email ||
+                                            "—"}
+                                        </span>
+                                      </span>
+                                      {par.childIds.length > 0 && (
+                                        <Badge tone="neutral" className="shrink-0 text-[9px]">
+                                          {par.childIds.length} enfant(s)
+                                        </Badge>
+                                      )}
+                                    </button>
+                                  ))
+                                )}
+                              </div>
+                            )}
+                            <p className="mt-1.5 text-[10px] text-muted">
+                              {db.parents.length > 0 &&
+                                `${parentMatches.length} parent(s) affiché(s) sur ${db.parents.length}.`}
+                            </p>
+                          </>
                         )}
                       </div>
                     </motion.div>

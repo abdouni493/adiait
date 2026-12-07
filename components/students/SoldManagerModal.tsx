@@ -40,6 +40,7 @@ import {
   Gift,
   Pencil,
   Plus,
+  PlusCircle,
   Receipt,
   ShieldCheck,
   Wallet,
@@ -57,6 +58,7 @@ import {
   isFreeSub,
   moduleName as moduleNameOf,
   monthCodeLabel,
+  monthOrder,
   registrationNumberOf,
   salleName,
   soldFor,
@@ -106,6 +108,13 @@ export function SoldManagerModal({
     date: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  /**
+   * LES CARTES QUE LE SÉLECTEUR PROPOSE EN PLUS. La liste s'arrêtait à la
+   * carte 6 : un chevalier qui finissait sa 6e n'avait plus aucune carte à
+   * créditer, et le guichet restait bloqué. Le bouton « Nouvelle carte »
+   * ajoute la suivante — carte 7, puis 8 — sans plafond.
+   */
+  const [extraCards, setExtraCards] = useState(0);
   const [adding, setAdding] = useState(false);
   const [receipt, setReceipt] = useState<string | null>(null);
   /** la saisie d'un nouveau frais, ouverte depuis ce même écran */
@@ -146,6 +155,18 @@ export function SoldManagerModal({
             status,
             offered,
             monthsInDebt: enrollmentCycles(db, student.id, subId).filter((c) => c.balance < 0),
+            /**
+             * LA DERNIÈRE CARTE OUVERTE DE CET EMPLOI — la plus profonde entre
+             * celle où les séances en sont et celle qu'un versement a déjà
+             * créditée. C'est à partir d'elle que « Nouvelle carte » compte :
+             * la suivante est toujours +1, sans plafond.
+             */
+            lastCard: Math.max(
+              curIdx + 1,
+              ...db.payments
+                .filter((p) => p.studentId === student.id && p.subscriptionId === subId)
+                .map((p) => monthOrder(p.monthCode || "") + 1),
+            ),
           },
         ];
       }),
@@ -158,6 +179,18 @@ export function SoldManagerModal({
     (mx, r) => Math.max(mx, currentCycleIndex(db, student.id, r.subId) + 1),
     1,
   );
+
+  /** Jusqu'où va le sélecteur de cartes : la plus profonde carte atteinte (ou
+   *  créditée) par l'un de ses emplois, la carte ouverte à la main, et une
+   *  marge d'avance pour pouvoir payer d'avance. */
+  const deepestCard = rows.reduce((mx, r) => Math.max(mx, r.lastCard), maxMonth);
+  const cardCount = Math.max(
+    6,
+    deepestCard + 1,
+    monthOrder(target?.monthCode ?? "") + 1,
+    extraCards,
+  );
+  const cardCodes = Array.from({ length: cardCount }, (_, i) => `M${i + 1}`);
 
   const totalSold = rows.reduce((s, r) => s + r.sold, 0);
   const totalDebt = rows.reduce((s, r) => s + Math.max(0, -r.sold), 0);
@@ -267,7 +300,7 @@ export function SoldManagerModal({
               className="min-w-[170px]"
             >
               <option value="current">Carte en cours</option>
-              {Array.from({ length: Math.max(6, maxMonth + 2) }, (_, i) => `M${i + 1}`).map((c) => (
+              {cardCodes.map((c) => (
                 <option key={c} value={c}>
                   {monthCodeLabel(c)}
                 </option>
@@ -366,7 +399,7 @@ export function SoldManagerModal({
                       </div>
                     )}
 
-                    <div className="mt-2.5 flex justify-end">
+                    <div className="mt-2.5 flex flex-wrap items-center justify-end gap-2">
                       <Button
                         size="sm"
                         onClick={() =>
@@ -383,6 +416,32 @@ export function SoldManagerModal({
                         className="gap-1.5"
                       >
                         <Wallet className="h-3.5 w-3.5" /> Nouveau solde
+                      </Button>
+                      {/* LA CARTE SUIVANTE DE CET EMPLOI, d'un seul clic : son
+                          numéro s'incrémente tout seul depuis la dernière
+                          carte ouverte, et le montant proposé est le prix
+                          d'une carte. */}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          const next = r.lastCard + 1;
+                          setExtraCards((v) => Math.max(v, next));
+                          setTarget({
+                            subscriptionId: r.subId,
+                            label: r.label,
+                            monthCode: `M${next}`,
+                            amount: r.monthPrice || 0,
+                            suggestion: r.monthPrice || 0,
+                            description: `Ouverture ${monthCodeLabel(`M${next}`)} — ${r.label}`,
+                            date: todayIso(),
+                          });
+                        }}
+                        className="gap-1.5"
+                        title={`Créer la ${monthCodeLabel(`M${r.lastCard + 1}`)} et l'encaisser`}
+                      >
+                        <PlusCircle className="h-3.5 w-3.5" /> Nouvelle carte{" "}
+                        {carteShort(`M${r.lastCard + 1}`)}
                       </Button>
                     </div>
                   </div>
@@ -596,17 +655,35 @@ export function SoldManagerModal({
                 <label className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-muted">
                   Carte crédité
                 </label>
-                <Select
-                  value={target.monthCode}
-                  onChange={(e) => setTarget({ ...target, monthCode: e.target.value })}
-                  className="w-full"
-                >
-                  {Array.from({ length: Math.max(6, maxMonth + 2) }, (_, i) => `M${i + 1}`).map((c) => (
-                    <option key={c} value={c}>
-                      {monthCodeLabel(c)}
-                    </option>
-                  ))}
-                </Select>
+                <div className="flex items-center gap-2">
+                  <Select
+                    value={target.monthCode}
+                    onChange={(e) => setTarget({ ...target, monthCode: e.target.value })}
+                    className="w-full"
+                  >
+                    {cardCodes.map((c) => (
+                      <option key={c} value={c}>
+                        {monthCodeLabel(c)}
+                      </option>
+                    ))}
+                  </Select>
+                  {/* CRÉER LA CARTE SUIVANTE, TOUT DE SUITE. Un clic ouvre la
+                      carte d'après la dernière de la liste et la sélectionne :
+                      plus besoin d'attendre que les séances l'ouvrent, et plus
+                      de blocage à la carte 6. */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = cardCount + 1;
+                      setExtraCards(next);
+                      setTarget({ ...target, monthCode: `M${next}` });
+                    }}
+                    title={`Créer et créditer la ${monthCodeLabel(`M${cardCount + 1}`)}`}
+                    className="flex shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-primary/40 bg-primary-50/60 px-2.5 py-2 text-[10px] font-bold text-primary transition-colors hover:bg-primary-50"
+                  >
+                    <PlusCircle className="h-3.5 w-3.5" /> {carteShort(`M${cardCount + 1}`)}
+                  </button>
+                </div>
               </div>
               <div>
                 <label className="mb-1 block text-[10px] font-bold uppercase tracking-wider text-muted">
